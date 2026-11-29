@@ -45,7 +45,8 @@ Parameters:
 
   M6SesSenderEmail:
     Type: String
-    Default: CONFIGURE_VERIFIED_SES_SENDER_BEFORE_EMAIL
+    AllowedPattern: '[^\s@]+@[^\s@]+\.[^\s@]+'
+    ConstraintDescription: Must be a valid email address.
     Description: Verified SES sender identity for Milestone 6 notifications; configure before enabling email.
 
 # ============================================================
@@ -770,7 +771,7 @@ Resources:
       Name: !Sub /medislot/${Environment}/milestone6/ses-sender-email
       Type: String
       Value: !Ref M6SesSenderEmail
-      Description: Replace with a verified SES sender identity before enabling email delivery.
+      Description: Verified SES sender identity for notification delivery.
 
 
 # ============================================================

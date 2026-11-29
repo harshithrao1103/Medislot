@@ -48,7 +48,7 @@ The reminder dispatcher runs every five minutes and selects only still-CONFIRMED
 
 1. Back up the existing CloudFormation stacks and confirm the previous Waitlist physical table is absent (the project owner reported deleting it manually). The table key schema change requires a new physical table name (`medislot-${Environment}-waitlist-m6`) because DynamoDB cannot change a table's primary key in place.
 2. Run `database/MIGRATE_MILESTONE6_RESCHEDULE_LOCK.sql` against the existing RDS database before deploying the new Lambda/API code. The fresh schema also creates `reschedule_locks`. This table serializes reschedule starts against patient/doctor cancellation without changing the existing `reschedule_count` column.
-3. After verifying an email address or domain identity in SES `us-east-1`, set `data.M6SesSenderEmail` in `Cloudformation/parameters.json` to that verified sender and redeploy the Data Stack. The CloudFormation-managed SSM parameter is `/medislot/${Environment}/milestone6/ses-sender-email`. Until then, the placeholder prevents send attempts without claiming a notification dispatch.
+3. After verifying an email address or domain identity in SES `us-east-1`, set the GitHub Actions repository variable `SES_SENDER_EMAIL` to that verified sender and run the infrastructure deployment workflow. The CloudFormation-managed SSM parameter is `/medislot/${Environment}/milestone6/ses-sender-email`. The deployment rejects missing or malformed sender addresses.
 4. If the SES account is in the sandbox, verify recipient identities too or request SES production access.
 5. Package Lambda code with `bash scripts/package_lambdas.sh`. The new `milestone6` package is generated from `lambdas/milestone6/`.
 6. Upload versioned Lambda artifacts to the existing artifacts bucket using the repository's deployment workflow.
@@ -61,7 +61,7 @@ The reminder dispatcher runs every five minutes and selects only still-CONFIRMED
 
 - Verify the sender email or domain in the SES console for `us-east-1`.
 - Request production access if the account remains in the SES sandbox and real patient/doctor recipient addresses are not verified.
-- Set `data.M6SesSenderEmail` in `Cloudformation/parameters.json` and redeploy the Data Stack. The sender is never embedded in application source code.
+- Set the GitHub Actions repository variable `SES_SENDER_EMAIL` and run the infrastructure deployment workflow. The sender is never embedded in application source code.
 - The Appointment API Lambda role has `ses:SendEmail` scoped to SES identity ARNs. SES API traffic uses the new SES interface endpoint; no NAT is needed.
 - Test one appointment event and inspect the corresponding NotificationDispatch row. A successful attempt is `SENT`; an uncertain SES result is `UNKNOWN` and will not be resent.
 

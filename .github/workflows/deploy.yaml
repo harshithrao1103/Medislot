@@ -582,6 +582,8 @@ jobs:
           fi
 
       - name: Deploy Data Stack
+        env:
+          SES_SENDER_EMAIL: ${{ vars.SES_SENDER_EMAIL }}
         shell: bash
         run: |
           set -euo pipefail
@@ -594,7 +596,11 @@ jobs:
           ACCESS_MINUTES=$(jq -er '.data.JWTAccessTokenMinutes' "$CONFIG")
           REFRESH_DAYS=$(jq -er '.data.RefreshTokenDays' "$CONFIG")
           BCRYPT_FACTOR=$(jq -er '.data.BcryptWorkFactor' "$CONFIG")
-          M6_SES_SENDER=$(jq -er '.data.M6SesSenderEmail' "$CONFIG")
+          M6_SES_SENDER="$SES_SENDER_EMAIL"
+          if [[ ! "$M6_SES_SENDER" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; then
+            echo "::error::Set the GitHub Actions repository variable SES_SENDER_EMAIL to a verified SES email address."
+            exit 1
+          fi
 
           aws cloudformation deploy \
             --template-file Cloudformation/Data_Stack.yaml \
