@@ -38,6 +38,10 @@
     <p class="patient-timezone-note">All appointment times are displayed in India Standard Time (IST).</p>
   </section>
 
+  <section class="date-filter-card">
+    <strong>Your active waitlists: {% if active_count is not none %}{{ active_count }}/{{ patient_limit }}{% else %}Unavailable{% endif %}</strong>
+    {% if active_count is not none and active_count >= patient_limit %}<p>Maximum limit reached. Leave an existing waitlist before joining another.</p>{% endif %}
+  </section>
   <section class="slots-section">
     <div class="slots-heading">
       <div>
@@ -82,6 +86,7 @@
             <div class="time-slot-seats">
               {% if slot.booked_by_current_patient %}You have already booked this slot{% elif slot.free_seats > 0 %}{{ slot.free_seats }} seat{% if slot.free_seats != 1 %}s{% endif %} remaining{% else %}Fully booked · 0 seats remaining{% endif %}
             </div>
+            {% if slot.waitlist is not none %}<p>Waitlist: {{ slot.waitlist.count }}/{{ slot.waitlist.limit }}</p>{% endif %}
             {% if slot.booked_by_current_patient %}
             <span class="slot-book-unavailable">Your appointment is confirmed · no need to book again</span>
             {% elif slot.free_seats > 0 %}
@@ -90,11 +95,14 @@
             </button>
             {% else %}
             {% if slot.waitlist is not none %}
-            <p>Waitlist: {{ slot.waitlist.count }}/{{ slot.waitlist.limit }}</p>
             {% if slot.waitlist.joined %}
-            <a href="{{ url_for('patient_waitlists') }}">Joined waitlist · View my waitlists</a>
+            <button type="button" disabled>Joined Waitlist</button> <a href="{{ url_for('patient_waitlists') }}">View my waitlists</a>
             {% elif slot.waitlist.count >= slot.waitlist.limit %}
-            <button type="button" disabled>Waitlist full</button>
+            <button type="button" disabled>Waitlist Full ({{ slot.waitlist.count }}/{{ slot.waitlist.limit }})</button>
+            {% elif active_count is none %}
+            <button type="button" disabled>Waitlist availability unavailable</button>
+            {% elif active_count >= patient_limit %}
+            <button type="button" disabled>Waitlist Limit Reached</button>
             {% else %}
             <form method="post" action="{{ url_for('patient_join_slot_waitlist', doctor_id=doctor_id) }}">
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

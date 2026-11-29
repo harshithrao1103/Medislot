@@ -52,7 +52,7 @@
       <div class="topbar-right"><span class="topbar-status"><i></i> Portal online</span><span class="topbar-tag">{{ 'Patient workspace' if session.get('role') == 'patient' else 'Doctor workspace' if session.get('role') == 'doctor' else 'Welcome' }}</span></div>
     </header>
     <main>
-      {% for message in get_flashed_messages() %}<div class="alert" role="status"><span class="alert-mark">✓</span>{{ message }}</div>{% endfor %}
+      {% for category, message in get_flashed_messages(with_categories=true) %}<div class="alert {% if category == 'error' %}alert-error{% endif %}" role="{{ 'alert' if category == 'error' else 'status' }}"><span class="alert-mark">{{ '!' if category == 'error' else '✓' }}</span>{{ message }}</div>{% endfor %}
       {% block content %}{% endblock %}
     </main>
     <footer><span>© MediSlot</span><span>Thoughtful care starts with a better schedule.</span></footer>

@@ -30,11 +30,11 @@
   <div class="calendar-scroll" id="calendar-scroll">
     <div id="calendar-grid" aria-label="Appointment schedule"></div>
   </div>
-  <div class="calendar-footnote">Select an appointment slot to see its consultation type, time, capacity, and patient bookings. Inactive slots are not shown by the schedule API.</div>
+  <div class="calendar-footnote">Select an appointment slot to see its consultation type, time, capacity, patient bookings, and active waitlisted patients. Inactive slots are not shown by the schedule API.</div>
 </section>
 <dialog id="slot-dialog" class="slot-dialog">
   <div class="slot-dialog-head"><h2 id="slot-dialog-title">Slot details</h2><button type="button" id="slot-dialog-close" aria-label="Close details">✕</button></div>
-  <div id="slot-dialog-content"></div>
+  <div id="slot-dialog-content" data-waitlist-url="{{ url_for('doctor_slot_waitlist_page') }}"></div>
 </dialog>
 <script id="consultation-names" type="application/json">{{ consultation_names | tojson }}</script>
 <script src="{{ url_for('static', filename='schedule.js') }}" defer></script>

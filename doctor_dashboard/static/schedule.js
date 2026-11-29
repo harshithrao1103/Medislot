@@ -63,7 +63,27 @@
       const p=element('p'); const strong=element('strong','',`${label}: `); p.append(strong,document.createTextNode(value));content.append(p);
     }
     if(s.appointments.length){const h=element('strong','','Patients');const ul=element('ul');s.appointments.forEach(a=>ul.append(element('li','',`${a.patient_name} (${a.status})`)));content.append(h,ul);}
-    dialog.showModal();
+    const details=element('details'); details.open=true;
+    const summary=element('summary','','Active waitlist — loading…');
+    const list=element('div'); details.append(summary,list); content.append(details);
+    let requestNumber=0;
+    async function refreshWaitlist(){
+      const current=++requestNumber;
+      try {
+        const response=await fetch(`${content.dataset.waitlistUrl}?slot_id=${encodeURIComponent(s.slotId)}`,{credentials:'same-origin',cache:'no-store'});
+        if(!response.ok) throw new Error('Waitlist unavailable');
+        const data=await response.json();
+        if(current!==requestNumber || !details.isConnected)return;
+        summary.textContent=`Active waitlist (${data.count}/${data.limit})`;
+        list.replaceChildren();
+        if(!data.patients.length)list.append(element('p','','No active waitlisted patients.'));
+        else {const ol=element('ol'); data.patients.forEach(p=>ol.append(element('li','',`${p.name} — ${p.status==='OFFERED'?'Offer pending':'Waiting'}`)));list.append(ol);}
+      } catch(e){if(current===requestNumber && details.isConnected){summary.textContent='Active waitlist unavailable';list.replaceChildren();}}
+    }
+    const refresh=element('button','','Refresh waitlist');refresh.type='button';refresh.addEventListener('click',refreshWaitlist);content.append(refresh);
+    dialog.showModal(); refreshWaitlist();
+    const timer=setInterval(()=>{if(!dialog.open || !details.isConnected){clearInterval(timer);return;}refreshWaitlist();},15000);
+    dialog.addEventListener('close',()=>{clearInterval(timer);requestNumber++;},{once:true});
   }
   function renderHours(days,results) {
     const cols=days.length;

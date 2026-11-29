@@ -46,8 +46,8 @@ def db():
     sec=json.loads(boto3.client('secretsmanager').get_secret_value(SecretId=os.environ['DB_SECRET_ARN'])['SecretString'])
     return pymysql.connect(host=os.environ['DB_HOST'],port=int(os.environ.get('DB_PORT','3306')),user=sec['username'],password=sec['password'],database=os.environ['DB_NAME'],connect_timeout=8,autocommit=False,cursorclass=pymysql.cursors.DictCursor)
 
-def metric(name,value=1):
-    log.info(json.dumps({'_aws':{'Timestamp':int(time.time()*1000),'CloudWatchMetrics':[{'Namespace':'medislot','Dimensions':[['Environment']],'Metrics':[{'Name':name,'Unit':'Count'}]}]},name:value,'Environment':os.environ.get('ENVIRONMENT','unknown')}))
+def metric(name,value=1,unit='Count'):
+    log.info(json.dumps({'_aws':{'Timestamp':int(time.time()*1000),'CloudWatchMetrics':[{'Namespace':'medislot','Dimensions':[['Environment']],'Metrics':[{'Name':name,'Unit':unit}]}]},name:value,'Environment':os.environ.get('ENVIRONMENT','unknown')}))
 
 def now(): return dt.datetime.now(dt.timezone.utc)
 def ttl(seconds): return int(time.time())+seconds
@@ -76,11 +76,52 @@ def slot_waitlist_guard(slot_id, patient):
     if any(str(e['patientId']) == patient for e in entries):
         raise ApiError(409, 'You have already joined this waitlist')
     if len(entries) >= MAX_SLOT_WAITLIST:
-        raise ApiError(409, 'Waitlist full (5/5)')
+        raise ApiError(409, 'This slot’s waitlist is full (5/5). Please select another slot.')
     return {'Update': {'TableName': waitlist.name, 'Key': {k: serialize(v) for k,v in key.items()},
         'UpdateExpression': 'SET joinRevision = :next',
         'ConditionExpression': 'attribute_not_exists(joinRevision) OR joinRevision = :old' if revision == 0 else 'joinRevision = :old',
         'ExpressionAttributeValues': {':old': {'N': str(revision)}, ':next': {'N': str(revision+1)}}}}
+
+
+def patient_waitlist_count(patient):
+    meta = waitlist.get_item(Key={'PK': f'PATIENT#{patient}', 'SK': 'META'}, ConsistentRead=True).get('Item', {})
+    return int(meta.get('activeWaitlistCount', 0))
+
+
+def validate_join_slot(slot):
+    if slot.get('status') != 'AVAILABLE' or int(slot.get('capacity', 0)) <= 0 or dt.datetime.fromisoformat(slot['startTimeUTC'].replace('Z','+00:00')) <= now():
+        raise ApiError(409, 'This slot is no longer open for waitlist registration.')
+    if int(slot.get('bookedCount', 0)) < int(slot['capacity']):
+        if not slot.get('holdOfferId') and not active_slot_entries(slot['slotId']):
+            raise ApiError(409, 'An appointment is now available. Please book directly.')
+        raise ApiError(409, 'A seat is being allocated to an existing waitlisted patient. Please refresh and try again.')
+
+
+def validate_patient_limit(patient, limit):
+    if patient_waitlist_count(patient) >= limit:
+        raise ApiError(409, f'You have reached the maximum limit of {limit} active waitlists. Please leave an existing waitlist before joining another.')
+
+
+def doctor_slot_waitlist(event, cid):
+    auth = (event.get('requestContext') or {}).get('authorizer') or {}
+    doctor = str(auth.get('userId', ''))
+    if str(auth.get('role', '')).upper() != 'DOCTOR' or not doctor.isdigit():
+        raise ApiError(403, 'Doctor role required')
+    slot_id = (event.get('pathParameters') or {}).get('slotId')
+    find_slot(slot_id, doctor)
+    entries = sorted(active_slot_entries(slot_id), key=lambda e: e['SK'])
+    entries = [e for e in entries if str(e.get('doctorId')) == doctor]
+    patients = []
+    if entries:
+        conn = db()
+        try:
+            with conn.cursor() as cur:
+                for position, entry in enumerate(entries, 1):
+                    cur.execute('SELECT name FROM users WHERE user_id=%s', (int(entry['patientId']),))
+                    row = cur.fetchone() or {}
+                    patients.append({'name': row.get('name') or 'Patient name unavailable', 'position': position, 'status': entry['status']})
+        finally: conn.close()
+    return response(200, {'count': len(patients), 'limit': MAX_SLOT_WAITLIST, 'patients': patients}, cid)
 
 
 def join_waitlist(event, cid):
@@ -88,8 +129,7 @@ def join_waitlist(event, cid):
     if not slot_id: raise ApiError(400,'slotId is required')
     # Resolve the existing doctorId + slotKey inventory record; a waitlist is only valid for a full slot.
     slot=find_slot(slot_id)
-    if slot.get('status')!='AVAILABLE' or int(slot.get('capacity',0)) <= 0 or int(slot.get('bookedCount',0)) < int(slot.get('capacity',0)) or dt.datetime.fromisoformat(slot['startTimeUTC'].replace('Z','+00:00')) <= now():
-        raise ApiError(409,'Waitlist registration is only available when the slot is full')
+    validate_join_slot(slot)
     conn=db()
     try:
         with conn.cursor() as cur:
@@ -97,19 +137,24 @@ def join_waitlist(event, cid):
             if cur.fetchone(): raise ApiError(409, 'You already have an appointment for this slot')
     finally: conn.close()
     guard=slot_waitlist_guard(slot_id, patient)
+    limit=int(param('max-active-waitlists','5'))
+    validate_patient_limit(patient, limit)
     timestamp=now().isoformat(timespec='microseconds'); entry=uuid.uuid4().hex
     item={'PK':f'SLOT#{slot_id}','SK':f'ENTRY#{timestamp}#{entry}','entityType':'WAITLIST_ENTRY','entryId':entry,'slotId':str(slot_id),'doctorId':str(slot['doctorId']),'slotKey':slot['slotKey'],'patientId':patient,'joinedAt':timestamp,'status':'WAITING','updatedAt':timestamp,'GSI1PK':f'PATIENT#{patient}','GSI1SK':f'JOINED#{timestamp}#{entry}','ttlExpiresAt':ttl(60*60*24*90)}
     try:
         ddb_client.transact_write_items(TransactItems=[
           guard,
           {'ConditionCheck': {'TableName': slots.name, 'Key': {'doctorId': {'S': str(slot['doctorId'])}, 'slotKey': {'S': slot['slotKey']}}, 'ConditionExpression': '#st = :available AND bookedCount >= #cap', 'ExpressionAttributeNames': {'#st':'status','#cap':'capacity'}, 'ExpressionAttributeValues': {':available': {'S':'AVAILABLE'}}}},
-          {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':f'PATIENT#{patient}'},'SK':{'S':'META'}},'UpdateExpression':'SET activeWaitlistCount=if_not_exists(activeWaitlistCount,:zero)+:one','ConditionExpression':'attribute_not_exists(activeWaitlistCount) OR activeWaitlistCount < :max','ExpressionAttributeValues':{':zero':{'N':'0'},':one':{'N':'1'},':max':{'N':param('max-active-waitlists','5')}}}},
+          {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':f'PATIENT#{patient}'},'SK':{'S':'META'}},'UpdateExpression':'SET activeWaitlistCount=if_not_exists(activeWaitlistCount,:zero)+:one','ConditionExpression':'attribute_not_exists(activeWaitlistCount) OR activeWaitlistCount < :max','ExpressionAttributeValues':{':zero':{'N':'0'},':one':{'N':'1'},':max':{'N':str(limit)}}}},
           {'Put':{'TableName':waitlist.name,'Item':{k:serialize(v) for k,v in item.items()},'ConditionExpression':'attribute_not_exists(PK) AND attribute_not_exists(SK)'}},
           {'Put':{'TableName':waitlist.name,'Item':{'PK':{'S':f'PATIENT#{patient}'},'SK':{'S':f'SLOT#{slot_id}'},'entityType':{'S':'WAITLIST_DEDUP'},'entryId':{'S':entry}},'ConditionExpression':'attribute_not_exists(PK) AND attribute_not_exists(SK)'}}])
     except ClientError as e:
         if e.response['Error']['Code']=='TransactionCanceledException':
             slot_waitlist_guard(slot_id, patient)
-            raise ApiError(409,'Waitlist changed, slot is no longer full, or your five active waitlists limit was reached. Refresh and retry.')
+            validate_patient_limit(patient, limit)
+            latest = slots.get_item(Key={'doctorId': str(slot['doctorId']), 'slotKey': slot['slotKey']}, ConsistentRead=True).get('Item', {})
+            validate_join_slot(latest)
+            raise ApiError(409, 'Waitlist availability has changed. Please refresh and try again.')
         raise
     return response(201,{'entryId':entry,'status':'WAITING','slotId':str(slot_id)},cid)
 
@@ -150,13 +195,13 @@ def list_waitlists(event,cid):
     patient=identity(event)
     requested=(event.get('queryStringParameters') or {}).get('slot_ids')
     if requested is not None:
-        ids=list(dict.fromkeys(requested.split(',')))
+        ids=list(dict.fromkeys(requested.split(','))) if requested else []
         if len(ids)>20 or any(not x or len(x)>255 for x in ids): raise ApiError(400,'Request at most 20 valid slot IDs')
         summary={}
         for slot_id in ids:
             active=active_slot_entries(slot_id)
             summary[slot_id]={'count':len(active),'limit':MAX_SLOT_WAITLIST,'joined':any(str(e['patientId'])==patient for e in active)}
-        return response(200,{'slotWaitlists':summary},cid)
+        return response(200,{'slotWaitlists':summary,'activeCount':patient_waitlist_count(patient),'patientLimit':int(param('max-active-waitlists','5'))},cid)
     items=patient_entries(patient)
     if items:
         conn=db()
@@ -409,7 +454,7 @@ def reminder_dispatch(event,cid):
     finally: conn.close()
 
 def find_slot(slot_id, doctor_id=None):
-    kwargs={'FilterExpression':Attr('slotId').eq(str(slot_id))}
+    kwargs={'FilterExpression':Attr('slotId').eq(str(slot_id)), 'ConsistentRead': True}
     if doctor_id is not None: kwargs['FilterExpression']=kwargs['FilterExpression'] & Attr('doctorId').eq(str(doctor_id))
     found=[]
     while True:
@@ -549,6 +594,7 @@ def lambda_handler(event, context):
         if op=='list': return list_waitlists(event,cid)
         if op=='accept': return accept_offer(event,cid)
         method=event.get('httpMethod'); resource=event.get('resource')
+        if resource=='/slots/{slotId}/waitlist' and method=='GET': return doctor_slot_waitlist(event,cid)
         if resource=='/slots/{slotId}/waitlist' and method=='POST': return join_waitlist(event,cid)
         if resource=='/slots/{slotId}/waitlist' and method=='DELETE': return leave_waitlist(event,cid)
         if resource=='/patients/me/waitlists' and method=='GET': return list_waitlists(event,cid)

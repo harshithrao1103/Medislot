@@ -885,6 +885,13 @@ Resources:
       Action: lambda:InvokeFunction
       Principal: apigateway.amazonaws.com
       SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${AuthRestApi}/*/POST/slots/*/waitlist
+  Milestone6WaitlistDoctorReadInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Milestone6Lambda
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${AuthRestApi}/*/GET/slots/*/waitlist
   Milestone6WaitlistLeaveInvokePermission:
     Type: AWS::Lambda::Permission
     Properties:
@@ -1001,6 +1008,18 @@ Resources:
       RestApiId: !Ref AuthRestApi
       ResourceId: !Ref WaitlistSlotCollectionResource
       HttpMethod: POST
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref JwtAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${Milestone6Lambda.Arn}/invocations
+  WaitlistDoctorReadMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref AuthRestApi
+      ResourceId: !Ref WaitlistSlotCollectionResource
+      HttpMethod: GET
       AuthorizationType: CUSTOM
       AuthorizerId: !Ref JwtAuthorizer
       Integration:
@@ -2079,12 +2098,12 @@ Resources:
       RestApiId: !Ref AuthRestApi
       Description: !Sub Authentication API deployment ${CodeVersion}
 
-  # --- DoctorDomainDeploymentMilestone6V1: Deploys doctor, patient, public discovery and appointment API methods ---
+  # --- DoctorDomainDeploymentMilestone6V2: Deploys doctor, patient, public discovery and appointment API methods ---
   # IMPORTANT: CloudFormation only snapshots API Gateway methods into a NEW deployment when this
   # logical ID changes (changing Description alone just edits the old snapshot, so new routes such as
   # POST /appointments never reach the stage and callers get a misleading 403).
   # Rename this ID (e.g. ...Milestone5V2) whenever API methods/resources are added or changed.
-  DoctorDomainDeploymentMilestone6V1:
+  DoctorDomainDeploymentMilestone6V2:
     Type: AWS::ApiGateway::Deployment
     DependsOn:
       - AuthDeployment
@@ -2123,6 +2142,7 @@ Resources:
       - DoctorAppointmentCancelDelete
       - AppointmentRescheduleMethod
       - RescheduleExecutionStatusMethod
+      - WaitlistDoctorReadMethod
       - WaitlistJoinMethod
       - WaitlistLeaveMethod
       - PatientWaitlistsMethod
@@ -2157,7 +2177,7 @@ Resources:
             comment: Authentication and token responses must not be cached; throttling and logging are enabled.
     Properties:
       RestApiId: !Ref AuthRestApi
-      DeploymentId: !Ref DoctorDomainDeploymentMilestone6V1
+      DeploymentId: !Ref DoctorDomainDeploymentMilestone6V2
       StageName: !Ref Environment
       TracingEnabled: true
       AccessLogSetting:

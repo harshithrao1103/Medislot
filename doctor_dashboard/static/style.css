@@ -522,3 +522,5 @@ footer {
 @media(max-width:1000px){.reschedule-filters{grid-template-columns:repeat(3,minmax(0,1fr))}.reschedule-slot-option{grid-template-columns:1fr 1fr minmax(150px,1.2fr) 72px}.reschedule-claim-button{grid-column:1/-1;justify-self:end}}
 @media(max-width:700px){.reschedule-filters{grid-template-columns:repeat(2,minmax(0,1fr))}.reschedule-slot-option{grid-template-columns:1fr 1fr;gap:12px}.reschedule-slot-consult{grid-column:auto}.reschedule-slot-seats{grid-column:auto;grid-row:auto}.reschedule-claim-button{grid-column:1/-1;justify-self:stretch;width:100%}.reschedule-pagination{align-items:flex-start;flex-direction:column}.reschedule-pagination>div{width:100%;justify-content:space-between}}
 @media(max-width:420px){.reschedule-filters{grid-template-columns:1fr}.reschedule-filter-heading{align-items:flex-start}.reschedule-slot-option{padding:14px}}
+
+.alert.alert-error{background:#fff1f0;color:#a52222;border-color:#f3c4c4;border-left-color:#c52c2c}.alert-error .alert-mark{background:#f9d7d7;color:#a52222}

@@ -1,0 +1,1 @@
+Medislot 75: specific waitlist errors, patient count and button states, doctor schedule slot detail active names (read-only, refreshed every 15 seconds while open), scoped IAM permission and GET route. Deploy Security IAM and Application stacks plus Lambda and dashboard. No schema changes. Live AWS validation required. Existing historical retention unchanged.

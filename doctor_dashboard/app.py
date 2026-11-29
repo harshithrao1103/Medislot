@@ -1051,6 +1051,23 @@ def schedule():
     return render_template('schedule.html', day=day, consultation_names=names)
 
 
+@app.route('/doctor/slot-waitlist')
+@protected
+def doctor_slot_waitlist_page():
+    from flask import jsonify
+    slot_id = request.args.get('slot_id', '')
+    if not slot_id or len(slot_id) > 255 or '/' in slot_id:
+        return jsonify({'error': 'Invalid slot ID'}), 400
+    try:
+        from urllib.parse import quote
+        upstream = api('GET', '/slots/' + quote(slot_id, safe='') + '/waitlist')
+        result = jsonify(upstream.json())
+        result.headers['Cache-Control'] = 'no-store'
+        return result, upstream.status_code
+    except (requests.RequestException, ValueError):
+        return jsonify({'error': 'Unable to load waitlist'}), 502
+
+
 # ====================================================================
 # PROFILE PHOTO UPLOAD
 # ====================================================================
@@ -1581,12 +1598,17 @@ def patient_doctor(doctor_id):
 
         # Load slot waitlist counts in bounded batches using the existing API.
         waitlist_summary = {}
-        full_ids = [str(x['slotId']) for x in slots if int(x.get('freeSeats', 0)) == 0]
+        active_count = None
+        patient_limit = 5
+        full_ids = [str(x['slotId']) for x in slots]
         try:
-            for i in range(0, len(full_ids), 20):
+            for i in range(0, max(1, len(full_ids)), 20):
                 result = api('GET', '/patients/me/waitlists', params={'slot_ids': ','.join(full_ids[i:i+20])})
                 if result.ok:
-                    waitlist_summary.update(result.json().get('slotWaitlists', {}))
+                    payload = result.json()
+                    waitlist_summary.update(payload.get('slotWaitlists', {}))
+                    active_count = payload.get('activeCount')
+                    patient_limit = payload.get('patientLimit', 5)
         except (requests.RequestException, ValueError):
             app.logger.warning('Unable to load slot waitlist availability')
         for slot in slots:
@@ -1744,6 +1766,7 @@ def patient_doctor(doctor_id):
             doctor=doctor,
             doctor_id=doctor_id,
             slots=slots,
+            active_count=active_count, patient_limit=patient_limit,
             start=start,
             end=end
         )
@@ -1766,9 +1789,9 @@ def patient_join_slot_waitlist(doctor_id):
     slot_id = request.form.get('slot_id', '').strip()
     try:
         upstream = api('POST', f'/slots/{slot_id}/waitlist')
-        flash('Joined waitlist successfully' if upstream.ok else api_error(upstream))
+        flash('You have successfully joined the waitlist.' if upstream.ok else api_error(upstream), 'success' if upstream.ok else 'error')
     except requests.RequestException:
-        flash('Waitlist service is temporarily unavailable')
+        flash('Waitlist service is temporarily unavailable', 'error')
     return redirect(url_for('patient_doctor', doctor_id=doctor_id, start_date=request.form.get('start_date'), end_date=request.form.get('end_date')))
 
 
@@ -1786,20 +1809,20 @@ def patient_waitlists():
                 offer_id = request.form.get('offer_id', '').strip()
                 upstream = api('POST', f'/waitlist-offers/{offer_id}/accept')
             else:
-                flash('Invalid waitlist action')
+                flash('Invalid waitlist action', 'error')
                 return redirect(url_for('patient_waitlists'))
-            flash('Waitlist action completed' if upstream.ok else api_error(upstream))
+            flash(('You have successfully left the waitlist.' if action == 'leave' else 'Appointment offer accepted.') if upstream.ok else api_error(upstream), 'success' if upstream.ok else 'error')
         except requests.RequestException:
-            flash('Waitlist service is temporarily unavailable')
+            flash('Waitlist service is temporarily unavailable', 'error')
         return redirect(url_for('patient_waitlists'))
     try:
         upstream = api('GET', '/patients/me/waitlists')
         if not upstream.ok:
-            flash(api_error(upstream)); items = []
+            flash(api_error(upstream), 'error'); items = []
         else:
             items = upstream.json().get('waitlists', [])
     except (requests.RequestException, ValueError):
-        flash('Unable to load waitlists right now'); items = []
+        flash('Unable to load waitlists right now', 'error'); items = []
     return render_template('patient_waitlists.html', waitlists=items)
 
 
