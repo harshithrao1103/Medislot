@@ -37,5 +37,5 @@
   <div id="slot-dialog-content" data-waitlist-url="{{ url_for('doctor_slot_waitlist_page') }}"></div>
 </dialog>
 <script id="consultation-names" type="application/json">{{ consultation_names | tojson }}</script>
-<script src="{{ url_for('static', filename='schedule.js') }}" defer></script>
+<script src="{{ url_for('static', filename='schedule.js', v='77') }}" defer></script>
 {% endblock %}

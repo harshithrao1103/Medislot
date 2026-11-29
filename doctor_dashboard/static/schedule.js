@@ -6,7 +6,6 @@
   const range = document.getElementById('calendar-range');
   const datePicker = document.getElementById('calendar-date');
   const dialog = document.getElementById('slot-dialog');
-  const cache = new Map();
   const today = iso(new Date());
   let anchor = parseDay(datePicker.value);
   let view = 'workweek';
@@ -43,12 +42,11 @@
     datePicker.value=iso(anchor);
   }
   async function loadDay(day) {
-    if(cache.has(day)) return cache.get(day);
-    const response=await fetch(`${window.location.pathname}?date=${encodeURIComponent(day)}&format=json`,{credentials:'same-origin',headers:{Accept:'application/json'}});
+    const response=await fetch(`${window.location.pathname}?date=${encodeURIComponent(day)}&format=json`,{credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'}});
     if(!response.ok) throw new Error(`Could not load ${day} (${response.status})`);
     const payload=await response.json();
     if(!Array.isArray(payload.slots)) throw new Error(`Invalid schedule response for ${day}`);
-    cache.set(day,payload.slots); return payload.slots;
+    return payload.slots;
   }
   async function fetchAll(days,gen) {
     const results={}; let next=0; const errors=[];

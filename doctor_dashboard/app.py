@@ -1027,23 +1027,30 @@ def schedule():
                 local_end = end.astimezone(ZoneInfo('Asia/Kolkata'))
                 if local_start.date().isoformat() != day:
                     continue
+                # Confirmed appointments are a lower bound on occupied seats.
+                # Preserve DynamoDB reservations that may not yet be committed in SQL.
+                appointments = item.get('appointments', [])
+                confirmed_count = sum(a.get('status') == 'CONFIRMED' for a in appointments)
+                booked_count = max(0, int(item.get('bookedCount', 0)), confirmed_count)
                 slots.append({
                     'slotId': str(item.get('slotId', '')),
                     'start': local_start.strftime('%H:%M'),
                     'end': local_end.strftime('%H:%M'),
                     'consultationTypeId': str(item.get('consultationTypeId', '')),
                     'capacity': int(item.get('capacity', 0)),
-                    'bookedCount': int(item.get('bookedCount', 0)),
+                    'bookedCount': booked_count,
                     'status': str(item.get('status', 'AVAILABLE')),
                     'appointments': [
                         {'patient_name': str(a.get('patient_name', '')),
                          'status': str(a.get('status', ''))}
-                        for a in item.get('appointments', [])
+                        for a in appointments
                     ],
                 })
             except (KeyError, ValueError, TypeError, OverflowError):
                 continue
-        return jsonify({'date': day, 'slots': slots})
+        response = jsonify({'date': day, 'slots': slots})
+        response.headers['Cache-Control'] = 'no-store'
+        return response
 
     consults = page_get('/doctors/me/consultation-types')
     names = {str(x['consultation_type_id']): x['name']
