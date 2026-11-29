@@ -100,7 +100,7 @@ def join_waitlist(event, cid):
     timestamp=now().isoformat(timespec='microseconds'); entry=uuid.uuid4().hex
     item={'PK':f'SLOT#{slot_id}','SK':f'ENTRY#{timestamp}#{entry}','entityType':'WAITLIST_ENTRY','entryId':entry,'slotId':str(slot_id),'doctorId':str(slot['doctorId']),'slotKey':slot['slotKey'],'patientId':patient,'joinedAt':timestamp,'status':'WAITING','updatedAt':timestamp,'GSI1PK':f'PATIENT#{patient}','GSI1SK':f'JOINED#{timestamp}#{entry}','ttlExpiresAt':ttl(60*60*24*90)}
     try:
-        ddb.meta.client.transact_write_items(TransactItems=[
+        ddb_client.transact_write_items(TransactItems=[
           guard,
           {'ConditionCheck': {'TableName': slots.name, 'Key': {'doctorId': {'S': str(slot['doctorId'])}, 'slotKey': {'S': slot['slotKey']}}, 'ConditionExpression': '#st = :available AND bookedCount >= #cap', 'ExpressionAttributeNames': {'#st':'status','#cap':'capacity'}, 'ExpressionAttributeValues': {':available': {'S':'AVAILABLE'}}}},
           {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':f'PATIENT#{patient}'},'SK':{'S':'META'}},'UpdateExpression':'SET activeWaitlistCount=if_not_exists(activeWaitlistCount,:zero)+:one','ConditionExpression':'attribute_not_exists(activeWaitlistCount) OR activeWaitlistCount < :max','ExpressionAttributeValues':{':zero':{'N':'0'},':one':{'N':'1'},':max':{'N':param('max-active-waitlists','5')}}}},
@@ -141,7 +141,7 @@ def leave_waitlist(event,cid):
          {'Delete':{'TableName':waitlist.name,'Key':{'PK':{'S':f"PATIENT#{patient}"},'SK':{'S':f"SLOT#{slot_id}"}}}}]
     if offered:
         tx.append({'Update':{'TableName':slots.name,'Key':{'doctorId':{'S':item['doctorId']},'slotKey':{'S':item['slotKey']}},'UpdateExpression':'REMOVE holdOfferId,holdPatientId,holdExpiresAt','ConditionExpression':'holdOfferId=:offer AND holdPatientId=:patient','ExpressionAttributeValues':{':offer':{'S':item['offerId']},':patient':{'S':patient}}}})
-    try: ddb.meta.client.transact_write_items(TransactItems=tx)
+    try: ddb_client.transact_write_items(TransactItems=tx)
     except ClientError: raise ApiError(409,'Waitlist entry changed concurrently; refresh and retry')
     if offered: promote({'doctorId':item['doctorId'],'slotId':item['slotId'],'slotKey':item['slotKey']},cid)
     return response(200,{'status':'LEFT'},cid)
@@ -195,7 +195,7 @@ def promote(detail,cid='system'):
       for entry in fifo_waiting_entries(q.get('Items',[])):
         offer=uuid.uuid4().hex; expiry=now()+dt.timedelta(seconds=hold_seconds); exp=expiry.isoformat(); stamp=now().isoformat()
         try:
-            ddb.meta.client.transact_write_items(TransactItems=[
+            ddb_client.transact_write_items(TransactItems=[
               {'Update':{'TableName':slots.name,'Key':{'doctorId':{'S':str(detail['doctorId'])},'slotKey':{'S':detail['slotKey']}},'UpdateExpression':'SET holdOfferId=:o,holdPatientId=:p,holdExpiresAt=:e','ConditionExpression':'#st=:available AND bookedCount < #cap AND attribute_not_exists(holdOfferId)','ExpressionAttributeNames':{'#st':'status','#cap':'capacity'},'ExpressionAttributeValues':{':o':{'S':offer},':p':{'S':entry['patientId']},':e':{'S':exp},':available':{'S':'AVAILABLE'}}}},
               {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':entry['PK']},'SK':{'S':entry['SK']}},'UpdateExpression':'SET #s=:offered,offerId=:o,offerStatus=:pending,offeredAt=:now,offerExpiresAt=:exp,updatedAt=:now,notificationPending=:true,notificationEventId=:eventId','ConditionExpression':'#s=:waiting','ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':{':offered':{'S':'OFFERED'},':waiting':{'S':'WAITING'},':o':{'S':offer},':pending':{'S':'PENDING'},':now':{'S':stamp},':exp':{'S':exp},':true':{'BOOL':True},':eventId':{'S':f'WaitlistHoldOfferIssued#{offer}'}}}}
             ])
@@ -219,7 +219,7 @@ def publish(kind,detail,cid):
         raise RuntimeError(f"EventBridge failed to publish {kind}: {result.get('Entries')}")
 
 def _finalize_accepted_entry(entry,patient,offer_id):
-    ddb.meta.client.transact_write_items(TransactItems=[
+    ddb_client.transact_write_items(TransactItems=[
       {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':entry['PK']},'SK':{'S':entry['SK']}},'UpdateExpression':'SET #s=:accepted,offerStatus=:accepted,acceptedAt=if_not_exists(acceptedAt,:now),updatedAt=:now','ConditionExpression':'#s=:offered AND offerId=:offer','ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':{':accepted':{'S':'ACCEPTED'},':offered':{'S':'OFFERED'},':offer':{'S':offer_id},':now':{'S':now().isoformat()}}}},
       {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':f"PATIENT#{patient}"},'SK':{'S':'META'}},'UpdateExpression':'SET activeWaitlistCount=activeWaitlistCount-:one','ConditionExpression':'activeWaitlistCount >= :one','ExpressionAttributeValues':{':one':{'N':'1'}}}},
       {'Delete':{'TableName':waitlist.name,'Key':{'PK':{'S':f"PATIENT#{patient}"},'SK':{'S':f"SLOT#{entry['slotId']}"}}}}])
@@ -297,7 +297,7 @@ def expire_offers(event,cid):
                         waitlist.update_item(Key={'PK':e['PK'],'SK':e['SK']},UpdateExpression='SET promotionPending=:false',ExpressionAttributeValues={':false':False})
                     continue
                 patient=e['patientId']; event_id=f"WaitlistHoldOfferExpired#{e['offerId']}"
-                ddb.meta.client.transact_write_items(TransactItems=[
+                ddb_client.transact_write_items(TransactItems=[
                   {'Update':{'TableName':slots.name,'Key':{'doctorId':{'S':e['doctorId']},'slotKey':{'S':e['slotKey']}},'UpdateExpression':'REMOVE holdOfferId,holdPatientId,holdExpiresAt','ConditionExpression':'holdOfferId=:o AND holdPatientId=:p','ExpressionAttributeValues':{':o':{'S':e['offerId']},':p':{'S':patient}}}},
                   {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':e['PK']},'SK':{'S':e['SK']}},'UpdateExpression':'SET #s=:expired,offerStatus=:expired,updatedAt=:now,notificationPending=:true,promotionPending=:true,notificationEventId=:eventId','ConditionExpression':'#s=:offered AND offerId=:o','ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':{':expired':{'S':'EXPIRED'},':offered':{'S':'OFFERED'},':o':{'S':e['offerId']},':now':{'S':now_iso},':true':{'BOOL':True},':eventId':{'S':event_id}}}},
                   {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':f'PATIENT#{patient}'},'SK':{'S':'META'}},'UpdateExpression':'SET activeWaitlistCount=activeWaitlistCount-:one','ConditionExpression':'activeWaitlistCount >= :one','ExpressionAttributeValues':{':one':{'N':'1'}}}},
