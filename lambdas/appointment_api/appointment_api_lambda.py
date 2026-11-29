@@ -458,7 +458,7 @@ def _release_seat(doctor_id, slot_key):
     """Compensate a DynamoDB seat reservation when no RDS booking committed."""
     _slots.update_item(
         Key={"doctorId": str(doctor_id), "slotKey": str(slot_key)},
-        UpdateExpression="SET #bc = #bc - :one, #v = #v + :one",
+        UpdateExpression="SET #bc = #bc - :one, #v = if_not_exists(#v, :zero) + :one",
         ConditionExpression="attribute_exists(#bc) AND #bc > :zero",
         ExpressionAttributeNames={
             "#bc": "bookedCount",
@@ -474,13 +474,17 @@ def _release_seat(doctor_id, slot_key):
 # Insert an event into the RDS outbox in the same transaction as the related business change.
 # PURPOSE: Add a pending event to the RDS outbox within the caller's current database transaction.
 def _outbox(cur, aggregate_type, aggregate_id, event_type, payload):
+    event_id = str(uuid.uuid4())
+    if event_type == "SlotSeatFreed":
+        payload = {**payload, "eventId": event_id, "releaseVersion": 2}
     cur.execute(
         """INSERT INTO event_outbox
            (event_id, aggregate_type, aggregate_id, event_type, payload, status, created_at)
            VALUES (%s, %s, %s, %s, %s, 'PENDING', UTC_TIMESTAMP())""",
-        (str(uuid.uuid4()), aggregate_type, str(aggregate_id), event_type,
+        (event_id, aggregate_type, str(aggregate_id), event_type,
          json.dumps(payload, default=_json_safe, separators=(",", ":"))),
     )
+    return event_id
 
 
 # BOOKING: validate the patient/request, reserve capacity, create the appointment, and queue an event.
@@ -712,15 +716,16 @@ def cancel_appointment(event, correlation):
                 raise ApiError(500, "Associated slot inventory record not found")
                         # Queue appointment-cancelled and seat-freed events in the same transaction.
             _outbox(cur, "APPOINTMENT", appointment_id, "AppointmentCancelled", {"appointmentId": appointment_id, "actor": "PATIENT", "refundPercentage": str(percentage), "refundAmount": str(refund)})
-            _outbox(cur, "SLOT", appt["slot_id"], "SlotSeatFreed", {"doctorId": appt["doctor_id"], "slotId": appt["slot_id"], "slotKey": slot["slotKey"], "appointmentId": appointment_id})
+            release_event_id = _outbox(cur, "SLOT", appt["slot_id"], "SlotSeatFreed", {"doctorId": appt["doctor_id"], "slotId": appt["slot_id"], "slotKey": slot["slotKey"], "appointmentId": appointment_id})
         conn.commit()
                 # Try to release the seat immediately; the pending outbox event provides retry protection.
-        # Free the seat immediately (best effort). _release_seat_once is idempotent (keyed by appointment id),
+        # Free the seat immediately (best effort). _release_seat_once is idempotent (keyed by release event id),
         # so if this fails the PENDING SlotSeatFreed outbox row is retried by the scheduler, and if it succeeds
         # the later dispatcher run will not release the seat a second time.
         try:
             _release_seat_once({"appointmentId": appointment_id, "doctorId": appt["doctor_id"],
-                                "slotId": appt["slot_id"], "slotKey": slot["slotKey"]})
+                                "slotId": appt["slot_id"], "slotKey": slot["slotKey"],
+                                "eventId": release_event_id, "releaseVersion": 2})
         except Exception:
             log.exception("Immediate seat release failed; outbox dispatcher will retry appointmentId=%s", appointment_id)
         _metric("CancellationsByTier", 1, {"Environment": os.environ.get("ENVIRONMENT", "unknown"), "Tier": tier})
@@ -1059,8 +1064,49 @@ def _release_seat_once(payload):
     doctor_id = str(payload["doctorId"])
     slot_key = str(payload["slotKey"])
 
-        # This unique key prevents the same appointment's seat from being released twice.
-    release_key = f"seat-release#{appointment_id}"
+        # The event identity prevents the same release from being applied twice.
+    event_id = str(payload["eventId"])
+    # The reschedule saga has already atomically released its original seat.
+    if event_id.startswith("RESCHEDULE_SLOT_FREED#"):
+        return
+    release_key = f"seat-release-event#{event_id}"
+    prior = _idempotency.get_item(Key={"idempotencyKey": release_key}, ConsistentRead=True).get("Item")
+    if prior and prior.get("status") == "COMPLETED":
+        _deactivate_blackout_slot_if_empty(doctor_id, slot_key, appointment_id)
+        return
+    # Old cancellation events may already have been applied by the old immediate
+    # release path. Its appointment-only marker cannot distinguish reschedules.
+    # Do not guess and decrement a potentially occupied seat a second time.
+    if payload.get("releaseVersion") != 2:
+        legacy = _idempotency.get_item(Key={"idempotencyKey": f"seat-release#{appointment_id}"}, ConsistentRead=True).get("Item")
+        current = _slots.get_item(Key={"doctorId": doctor_id, "slotKey": slot_key}, ConsistentRead=True).get("Item")
+        if current and current.get("bookedCount") == 0:
+            # No decrement is needed. Verify that RDS has no confirmed booking
+            # before replaying this historical notification. Never overwrite counts.
+            conn = db_connection()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT COUNT(*) AS n FROM appointments WHERE doctor_id=%s AND slot_id=%s AND status='CONFIRMED'", (doctor_id, payload["slotId"]))
+                    empty = int(cur.fetchone()["n"]) == 0
+            finally:
+                conn.close()
+            if empty:
+                # Persist a no-op marker with a zero-count guard so a later retry
+                # cannot decrement a newly booked seat.
+                try:
+                    _ddb_client.transact_write_items(TransactItems=[
+                        {"Put": {"TableName": os.environ["IDEMPOTENCY_TABLE"], "Item": {"idempotencyKey": {"S": release_key}, "status": {"S": "COMPLETED"}, "expiresAt": {"N": str(int(time.time()) + 30*86400)}}, "ConditionExpression": "attribute_not_exists(idempotencyKey)"}},
+                        {"ConditionCheck": {"TableName": os.environ["SLOTS_TABLE"], "Key": {"doctorId": {"S": doctor_id}, "slotKey": {"S": slot_key}}, "ConditionExpression": "bookedCount = :zero", "ExpressionAttributeValues": {":zero": {"N": "0"}}}}
+                    ])
+                except ClientError:
+                    prior = _idempotency.get_item(Key={"idempotencyKey": release_key}, ConsistentRead=True).get("Item")
+                    if not prior or prior.get("status") != "COMPLETED":
+                        raise
+                _deactivate_blackout_slot_if_empty(doctor_id, slot_key, appointment_id)
+                return
+            raise RuntimeError("Zero slot count conflicts with confirmed appointments; reconciliation required")
+        if legacy and legacy.get("status") == "COMPLETED":
+            raise RuntimeError("Legacy release marker is ambiguous; reconcile slot before replay")
     client = _ddb_client
     now = int(time.time())
 
@@ -1088,7 +1134,7 @@ def _release_seat_once(payload):
                             "doctorId": {"S": doctor_id},
                             "slotKey": {"S": slot_key},
                         },
-                        "UpdateExpression": "SET #bc = #bc - :one, #v = #v + :one",
+                        "UpdateExpression": "SET #bc = #bc - :one, #v = if_not_exists(#v, :zero) + :one",
                         "ConditionExpression": "attribute_exists(#bc) AND #bc > :zero",
                         "ExpressionAttributeNames": {
                             "#bc": "bookedCount",
@@ -1155,18 +1201,19 @@ def dispatch_outbox(event, correlation):
     try:
         with conn.cursor() as cur:
                         # Lock pending rows; SKIP LOCKED allows concurrent dispatchers to process separate rows.
-            cur.execute("SELECT event_id,event_type,payload FROM event_outbox WHERE status='PENDING' ORDER BY created_at LIMIT %s FOR UPDATE SKIP LOCKED", (limit,))
+            cur.execute("SELECT event_id,event_type,payload FROM event_outbox WHERE status='PENDING' ORDER BY attempt_count, created_at LIMIT %s FOR UPDATE SKIP LOCKED", (limit,))
             rows = cur.fetchall()
         for row in rows:
             try:
                 payload = row["payload"]
                 if isinstance(payload, str):
                     payload = json.loads(payload)
-                payload.setdefault("eventId", row["event_id"])
+                payload["eventId"] = row["event_id"]
                                 # Release the DynamoDB seat before publishing a seat-freed event.
                 if row["event_type"] == "SlotSeatFreed":
-                    payload["slotKey"] = payload.get("slotKey") or _slot(payload["doctorId"], payload["slotId"])["slotKey"]
-                    _release_seat_once(payload)
+                    if not str(row["event_id"]).startswith("RESCHEDULE_SLOT_FREED#"):
+                        payload["slotKey"] = payload.get("slotKey") or _slot(payload["doctorId"], payload["slotId"])["slotKey"]
+                        _release_seat_once(payload)
                                 # Publish this event to the configured EventBridge event bus.
                 result = _events.put_events(Entries=[{
                     "EventBusName": os.environ["EVENT_BUS_NAME"],
