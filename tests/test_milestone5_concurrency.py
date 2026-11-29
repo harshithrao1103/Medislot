@@ -38,6 +38,8 @@ class AtomicFakeSlots:
         }
         self.lock = threading.Lock()
 
+    name = "test-slots"
+
     def get_item(self, **kwargs):
         with self.lock:
             return {"Item": dict(self.item)}
@@ -50,7 +52,7 @@ class AtomicFakeSlots:
                 and self.item["version"] == values[":version"]
                 and self.item["bookedCount"] == values[":booked"]
                 and self.item["capacity"] == values[":capacity"]
-                and self.item["bookedCount"] < values[":capacity"]
+                and self.item["bookedCount"] < values[":limit"]
             )
             if not valid:
                 raise ClientError(
@@ -65,6 +67,19 @@ class AtomicFakeSlots:
 def test_20_concurrent_bookings_capacity_three_exactly_three_succeed(monkeypatch):
     table = AtomicFakeSlots(capacity=3)
     monkeypatch.setattr(api, "_slots", table)
+    class Queue:
+        name = 'test-waitlist'
+        def get_item(self, **kwargs): return {}
+        def query(self, **kwargs): return {'Items': []}
+    class Resource:
+        def Table(self, name): return Queue()
+    class Client:
+        def transact_write_items(self, TransactItems):
+            update = TransactItems[1]['Update']
+            table.update_item(ExpressionAttributeValues={k:int(v['N']) if 'N' in v else v['S'] for k,v in update['ExpressionAttributeValues'].items()})
+    monkeypatch.setenv('WAITLIST_TABLE','test-waitlist')
+    monkeypatch.setattr(api.boto3,'resource',lambda *a: Resource())
+    monkeypatch.setattr(api.boto3,'client',lambda *a: Client())
     slot = dict(table.item)
 
     def attempt(_):

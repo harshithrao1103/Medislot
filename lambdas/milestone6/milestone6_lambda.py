@@ -5,6 +5,7 @@ appointment system of record. Notifications use EventBridge -> Lambda -> SES wit
 at-most-once dispatch claim (UNKNOWN is never resent automatically).
 """
 from __future__ import annotations
+import html
 import datetime as dt, hashlib, json, logging, os, time, uuid
 from decimal import Decimal
 
@@ -83,6 +84,16 @@ def slot_waitlist_guard(slot_id, patient):
         'ExpressionAttributeValues': {':old': {'N': str(revision)}, ':next': {'N': str(revision+1)}}}}
 
 
+def public_claim_guard(slot):
+    key={'PK':f"SLOT#{slot['slotId']}",'SK':'META'}
+    meta=waitlist.get_item(Key=key,ConsistentRead=True).get('Item',{})
+    revision=int(meta.get('joinRevision',0))
+    active=active_slot_entries(slot['slotId'])
+    reserved=max(len(active),(int(slot.get('reservedCount',0))+int(bool(slot.get('holdOfferId')))))
+    limit=int(slot['capacity'])-reserved
+    if int(slot.get('bookedCount',0))>=limit: raise ApiError(409,'Seats are reserved for the waitlist')
+    return {'ConditionCheck':{'TableName':waitlist.name,'Key':{k:serialize(v) for k,v in key.items()},'ConditionExpression':'attribute_not_exists(joinRevision) OR joinRevision=:rev' if revision==0 else 'joinRevision=:rev','ExpressionAttributeValues':{':rev':{'N':str(revision)}}}},limit
+
 def patient_waitlist_count(patient):
     meta = waitlist.get_item(Key={'PK': f'PATIENT#{patient}', 'SK': 'META'}, ConsistentRead=True).get('Item', {})
     return int(meta.get('activeWaitlistCount', 0))
@@ -91,10 +102,8 @@ def patient_waitlist_count(patient):
 def validate_join_slot(slot):
     if slot.get('status') != 'AVAILABLE' or int(slot.get('capacity', 0)) <= 0 or dt.datetime.fromisoformat(slot['startTimeUTC'].replace('Z','+00:00')) <= now():
         raise ApiError(409, 'This slot is no longer open for waitlist registration.')
-    if int(slot.get('bookedCount', 0)) < int(slot['capacity']):
-        if not slot.get('holdOfferId') and not active_slot_entries(slot['slotId']):
-            raise ApiError(409, 'An appointment is now available. Please book directly.')
-        raise ApiError(409, 'A seat is being allocated to an existing waitlisted patient. Please refresh and try again.')
+    if int(slot.get('bookedCount', 0)) + max(len(active_slot_entries(slot['slotId'])),(int(slot.get('reservedCount',0))+int(bool(slot.get('holdOfferId'))))) < int(slot['capacity']):
+        raise ApiError(409, 'An appointment is now available. Please book directly.')
 
 
 def validate_patient_limit(patient, limit):
@@ -124,6 +133,13 @@ def doctor_slot_waitlist(event, cid):
     return response(200, {'count': len(patients), 'limit': MAX_SLOT_WAITLIST, 'patients': patients}, cid)
 
 
+def waitlist_notice(item, kind):
+    event_id=f"{kind}#{item['entryId']}"
+    detail={k:item[k] for k in ('patientId','doctorId','slotId','entryId')}
+    detail['eventId']=event_id
+    if item.get('position'): detail['position']=item['position']
+    return {'Put':{'TableName':waitlist.name,'Item':{k:serialize(v) for k,v in {'PK':f"NOTICE#{event_id}",'SK':'EVENT','entityType':'WAITLIST_NOTICE','kind':kind,'payload':json.dumps(detail),'ttlExpiresAt':ttl(86400*90)}.items()}}}
+
 def join_waitlist(event, cid):
     patient=identity(event); slot_id=(event.get('pathParameters') or {}).get('slotId')
     if not slot_id: raise ApiError(400,'slotId is required')
@@ -137,14 +153,17 @@ def join_waitlist(event, cid):
             if cur.fetchone(): raise ApiError(409, 'You already have an appointment for this slot')
     finally: conn.close()
     guard=slot_waitlist_guard(slot_id, patient)
+    validate_join_slot(slot)
     limit=int(param('max-active-waitlists','5'))
     validate_patient_limit(patient, limit)
     timestamp=now().isoformat(timespec='microseconds'); entry=uuid.uuid4().hex
     item={'PK':f'SLOT#{slot_id}','SK':f'ENTRY#{timestamp}#{entry}','entityType':'WAITLIST_ENTRY','entryId':entry,'slotId':str(slot_id),'doctorId':str(slot['doctorId']),'slotKey':slot['slotKey'],'patientId':patient,'joinedAt':timestamp,'status':'WAITING','updatedAt':timestamp,'GSI1PK':f'PATIENT#{patient}','GSI1SK':f'JOINED#{timestamp}#{entry}','ttlExpiresAt':ttl(60*60*24*90)}
+    item['position']=len(active_slot_entries(slot_id))+1
     try:
         ddb_client.transact_write_items(TransactItems=[
           guard,
-          {'ConditionCheck': {'TableName': slots.name, 'Key': {'doctorId': {'S': str(slot['doctorId'])}, 'slotKey': {'S': slot['slotKey']}}, 'ConditionExpression': '#st = :available AND bookedCount >= #cap', 'ExpressionAttributeNames': {'#st':'status','#cap':'capacity'}, 'ExpressionAttributeValues': {':available': {'S':'AVAILABLE'}}}},
+          waitlist_notice(item, "WaitlistJoined"),
+          {'ConditionCheck': {'TableName': slots.name, 'Key': {'doctorId': {'S': str(slot['doctorId'])}, 'slotKey': {'S': slot['slotKey']}}, 'ConditionExpression': '#st = :available AND bookedCount = :booked AND #cap = :capacity AND #v=:version', 'ExpressionAttributeNames': {'#st':'status','#cap':'capacity','#v':'version'}, 'ExpressionAttributeValues': {':version':{'N':str(slot['version'])}, ':available': {'S':'AVAILABLE'}, ':booked':{'N':str(slot.get('bookedCount',0))}, ':capacity':{'N':str(slot['capacity'])}}}},
           {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':f'PATIENT#{patient}'},'SK':{'S':'META'}},'UpdateExpression':'SET activeWaitlistCount=if_not_exists(activeWaitlistCount,:zero)+:one','ConditionExpression':'attribute_not_exists(activeWaitlistCount) OR activeWaitlistCount < :max','ExpressionAttributeValues':{':zero':{'N':'0'},':one':{'N':'1'},':max':{'N':str(limit)}}}},
           {'Put':{'TableName':waitlist.name,'Item':{k:serialize(v) for k,v in item.items()},'ConditionExpression':'attribute_not_exists(PK) AND attribute_not_exists(SK)'}},
           {'Put':{'TableName':waitlist.name,'Item':{'PK':{'S':f'PATIENT#{patient}'},'SK':{'S':f'SLOT#{slot_id}'},'entityType':{'S':'WAITLIST_DEDUP'},'entryId':{'S':entry}},'ConditionExpression':'attribute_not_exists(PK) AND attribute_not_exists(SK)'}}])
@@ -181,14 +200,18 @@ def leave_waitlist(event,cid):
         return response(200,{'status':'LEFT','replayed':True},cid)
     if len(matches)!=1: raise ApiError(404,'Active waitlist entry not found')
     item=matches[0]; offered=item.get('status')=='OFFERED'
-    tx=[{'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':item['PK']},'SK':{'S':item['SK']}},'UpdateExpression':'SET #s=:left,updatedAt=:now,offerStatus=:cancel','ConditionExpression':'#s IN (:waiting,:offered)','ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':{':left':{'S':'LEFT'},':now':{'S':now().isoformat()},':cancel':{'S':'CANCELLED'},':waiting':{'S':'WAITING'},':offered':{'S':'OFFERED'}}}},
+    tx=[{'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':item['PK']},'SK':{'S':item['SK']}},'UpdateExpression':'SET #s=:left,updatedAt=:now,offerStatus=:cancel','ConditionExpression':'#s=:expected AND attribute_not_exists(claimInProgress)','ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':{':left':{'S':'LEFT'},':now':{'S':now().isoformat()},':cancel':{'S':'CANCELLED'},':expected':{'S':item['status']}}}},
          {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':f'PATIENT#{patient}'},'SK':{'S':'META'}},'UpdateExpression':'SET activeWaitlistCount=activeWaitlistCount - :one','ConditionExpression':'activeWaitlistCount >= :one','ExpressionAttributeValues':{':one':{'N':'1'}}}},
          {'Delete':{'TableName':waitlist.name,'Key':{'PK':{'S':f"PATIENT#{patient}"},'SK':{'S':f"SLOT#{slot_id}"}}}}]
+    tx.append(waitlist_notice(item, "WaitlistLeft"))
     if offered:
-        tx.append({'Update':{'TableName':slots.name,'Key':{'doctorId':{'S':item['doctorId']},'slotKey':{'S':item['slotKey']}},'UpdateExpression':'REMOVE holdOfferId,holdPatientId,holdExpiresAt','ConditionExpression':'holdOfferId=:offer AND holdPatientId=:patient','ExpressionAttributeValues':{':offer':{'S':item['offerId']},':patient':{'S':patient}}}})
+        tx.append({'Update':{'TableName':slots.name,'Key':{'doctorId':{'S':item['doctorId']},'slotKey':{'S':item['slotKey']}},'UpdateExpression':'REMOVE holdOfferId,holdPatientId,holdExpiresAt','ConditionExpression':'holdOfferId=:offer AND holdPatientId=:patient AND attribute_not_exists(holdClaiming)','ExpressionAttributeValues':{':offer':{'S':item['offerId']},':patient':{'S':patient}}}})
+    if offered and item.get("multiOffer"): tx[-1]=multi_slot_update(item,"release")
     try: ddb_client.transact_write_items(TransactItems=tx)
     except ClientError: raise ApiError(409,'Waitlist entry changed concurrently; refresh and retry')
-    if offered: promote({'doctorId':item['doctorId'],'slotId':item['slotId'],'slotKey':item['slotKey']},cid)
+    if offered:
+        try: promote({'doctorId':item['doctorId'],'slotId':item['slotId'],'slotKey':item['slotKey']},cid)
+        except Exception: log.exception('Promotion deferred to sweeper')
     return response(200,{'status':'LEFT'},cid)
 
 def list_waitlists(event,cid):
@@ -200,7 +223,8 @@ def list_waitlists(event,cid):
         summary={}
         for slot_id in ids:
             active=active_slot_entries(slot_id)
-            summary[slot_id]={'count':len(active),'limit':MAX_SLOT_WAITLIST,'joined':any(str(e['patientId'])==patient for e in active)}
+            own=next((e for e in active if str(e['patientId'])==patient),{})
+            summary[slot_id]={'count':len(active),'limit':MAX_SLOT_WAITLIST,'joined':bool(own),'offerId':own.get('offerId') if own.get('status')=='OFFERED' else None,'expiresAt':own.get('offerExpiresAt'),'position':next((i for i,e in enumerate(sorted(active,key=lambda e:e['SK']),1) if e==own),None)}
         return response(200,{'slotWaitlists':summary,'activeCount':patient_waitlist_count(patient),'patientLimit':int(param('max-active-waitlists','5'))},cid)
     items=patient_entries(patient)
     if items:
@@ -225,34 +249,52 @@ def list_waitlists(event,cid):
     return response(200,{'waitlists':items},cid)
 
 def promote(detail,cid='system'):
-    hold_seconds=int(param('hold-duration-seconds','900'))
-    pk=f"SLOT#{detail['slotId']}"
-    kwargs={'KeyConditionExpression':Key('PK').eq(pk),'ScanIndexForward':True}
-    while True:
-      q=waitlist.query(**kwargs)
-      for existing in q.get('Items',[]):
-        if existing.get('status')=='OFFERED' and not offer_is_expired(existing['offerExpiresAt'],now()):
-            if existing.get('notificationPending'):
-                event_id=existing.get('notificationEventId') or f"WaitlistHoldOfferIssued#{existing['offerId']}"
-                publish('WaitlistHoldOfferIssued',{'offerId':existing['offerId'],'patientId':existing['patientId'],'slotId':existing['slotId'],'expiresAt':existing['offerExpiresAt'],'eventId':event_id},cid)
-                waitlist.update_item(Key={'PK':existing['PK'],'SK':existing['SK']},UpdateExpression='SET notificationPending=:false',ExpressionAttributeValues={':false':False})
-            return True
-      for entry in fifo_waiting_entries(q.get('Items',[])):
-        offer=uuid.uuid4().hex; expiry=now()+dt.timedelta(seconds=hold_seconds); exp=expiry.isoformat(); stamp=now().isoformat()
+    key={'doctorId':str(detail['doctorId']),'slotKey':detail['slotKey']}
+    issued=False
+    for attempt in range(20):
+        sl=slots.get_item(Key=key,ConsistentRead=True).get('Item',{})
+        if not sl or sl.get('status')!='AVAILABLE' or dt.datetime.fromisoformat(sl['startTimeUTC'].replace('Z','+00:00'))<=now(): return issued
+        active=sorted(active_slot_entries(detail['slotId']),key=lambda e:e['SK'])
+        for e in active:
+            if e['status']=='OFFERED' and e.get('notificationPending') and not offer_is_expired(e['offerExpiresAt'],now()):
+                publish('WaitlistHoldOfferIssued',{'offerId':e['offerId'],'patientId':e['patientId'],'slotId':e['slotId'],'expiresAt':e['offerExpiresAt'],'eventId':e['notificationEventId']},cid)
+                waitlist.update_item(Key={'PK':e['PK'],'SK':e['SK']},UpdateExpression='SET notificationPending=:false',ExpressionAttributeValues={':false':False})
+        # Drain old single-offer records before issuing new-format offers.
+        if sl.get('holdOfferId'): return issued
+        reserved=int(sl.get('reservedCount',0)); booked=int(sl.get('bookedCount',0))
+        waiting=fifo_waiting_entries(active)
+        if not waiting or booked+reserved>=int(sl['capacity']): return issued
+        entry=waiting[0]; offer=uuid.uuid4().hex; stamp=now().isoformat()
+        exp=min(now()+dt.timedelta(seconds=int(param('hold-duration-seconds','900'))),dt.datetime.fromisoformat(sl['startTimeUTC'].replace('Z','+00:00'))).isoformat()
         try:
             ddb_client.transact_write_items(TransactItems=[
-              {'Update':{'TableName':slots.name,'Key':{'doctorId':{'S':str(detail['doctorId'])},'slotKey':{'S':detail['slotKey']}},'UpdateExpression':'SET holdOfferId=:o,holdPatientId=:p,holdExpiresAt=:e','ConditionExpression':'#st=:available AND bookedCount < #cap AND attribute_not_exists(holdOfferId)','ExpressionAttributeNames':{'#st':'status','#cap':'capacity'},'ExpressionAttributeValues':{':o':{'S':offer},':p':{'S':entry['patientId']},':e':{'S':exp},':available':{'S':'AVAILABLE'}}}},
-              {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':entry['PK']},'SK':{'S':entry['SK']}},'UpdateExpression':'SET #s=:offered,offerId=:o,offerStatus=:pending,offeredAt=:now,offerExpiresAt=:exp,updatedAt=:now,notificationPending=:true,notificationEventId=:eventId','ConditionExpression':'#s=:waiting','ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':{':offered':{'S':'OFFERED'},':waiting':{'S':'WAITING'},':o':{'S':offer},':pending':{'S':'PENDING'},':now':{'S':stamp},':exp':{'S':exp},':true':{'BOOL':True},':eventId':{'S':f'WaitlistHoldOfferIssued#{offer}'}}}}
+              {'Update':{'TableName':slots.name,'Key':{k:serialize(v) for k,v in key.items()},'UpdateExpression':'SET reservedCount=if_not_exists(reservedCount,:zero)+:one,#v=#v+:one','ConditionExpression':'#st=:available AND #v=:version AND bookedCount=:booked AND #cap=:capacity AND attribute_not_exists(holdOfferId)','ExpressionAttributeNames':{'#st':'status','#v':'version','#cap':'capacity'},'ExpressionAttributeValues':{':zero':serialize(0),':one':serialize(1),':available':serialize('AVAILABLE'),':version':serialize(int(sl['version'])),':booked':serialize(booked),':capacity':serialize(int(sl['capacity']))}}},
+              {'Update':{'TableName':waitlist.name,'Key':{'PK':serialize(entry['PK']),'SK':serialize(entry['SK'])},'UpdateExpression':'SET #s=:offered,offerId=:o,offerStatus=:pending,offeredAt=:now,offerExpiresAt=:exp,updatedAt=:now,notificationPending=:true,notificationEventId=:eventId,multiOffer=:true','ConditionExpression':'#s=:waiting','ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':{':offered':serialize('OFFERED'),':waiting':serialize('WAITING'),':o':serialize(offer),':pending':serialize('PENDING'),':now':serialize(stamp),':exp':serialize(exp),':true':serialize(True),':eventId':serialize(f'WaitlistHoldOfferIssued#{offer}')}}}
             ])
-            publish('WaitlistHoldOfferIssued',{'offerId':offer,'patientId':entry['patientId'],'slotId':entry['slotId'],'expiresAt':exp,'eventId':f'WaitlistHoldOfferIssued#{offer}'},cid)
-            waitlist.update_item(Key={'PK':entry['PK'],'SK':entry['SK']},UpdateExpression='SET notificationPending=:false',ExpressionAttributeValues={':false':False})
-            metric('WaitlistPromotions'); return True
+            issued=True; metric('WaitlistPromotions')
         except ClientError as exc:
             if exc.response['Error']['Code']=='TransactionCanceledException': continue
             raise
-      if not q.get('LastEvaluatedKey'): break
-      kwargs['ExclusiveStartKey']=q['LastEvaluatedKey']
-    return False
+    return issued
+
+
+def multi_slot_update(e, mode):
+    expressions={'release':'SET reservedCount=reservedCount-:one,#v=#v+:one','claim':'SET reservedCount=reservedCount-:one,bookedCount=bookedCount+:one,#v=#v+:one','restore':'SET reservedCount=reservedCount+:one,bookedCount=bookedCount-:one,#v=#v+:one'}
+    condition='bookedCount>=:one' if mode=='restore' else 'reservedCount>=:one'
+    names={'#v':'version'}; values={':one':serialize(1)}
+    if mode=='claim':
+        condition+=' AND bookedCount < #cap AND #st=:available'; names.update({'#cap':'capacity','#st':'status'}); values[':available']=serialize('AVAILABLE')
+    return {'Update':{'TableName':slots.name,'Key':{'doctorId':serialize(e['doctorId']),'slotKey':serialize(e['slotKey'])},'UpdateExpression':expressions[mode],'ConditionExpression':condition,'ExpressionAttributeNames':names,'ExpressionAttributeValues':values}}
+
+
+def multi_claim(e, restore=False):
+    values={':o':serialize(e['offerId']),':offered':serialize('OFFERED')}
+    condition='#s=:offered AND offerId=:o'
+    if restore:
+        expression='REMOVE claimInProgress'; condition+=' AND claimInProgress=:o'
+    else:
+        expression='SET claimInProgress=:o'; condition+=' AND attribute_not_exists(claimInProgress) AND offerExpiresAt>:now'; values[':now']=serialize(now().isoformat())
+    ddb_client.transact_write_items(TransactItems=[multi_slot_update(e,'restore' if restore else 'claim'),{'Update':{'TableName':waitlist.name,'Key':{'PK':serialize(e['PK']),'SK':serialize(e['SK'])},'UpdateExpression':expression,'ConditionExpression':condition,'ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':values}}])
 
 def publish(kind,detail,cid):
     bus=os.environ['EVENT_BUS_NAME']
@@ -264,10 +306,11 @@ def publish(kind,detail,cid):
         raise RuntimeError(f"EventBridge failed to publish {kind}: {result.get('Entries')}")
 
 def _finalize_accepted_entry(entry,patient,offer_id):
+    tx_hold={'Update':{'TableName':slots.name,'Key':{'doctorId':{'S':entry['doctorId']},'slotKey':{'S':entry['slotKey']}},'UpdateExpression':'REMOVE holdOfferId,holdPatientId,holdExpiresAt,holdClaiming','ConditionExpression':'holdOfferId=:o AND holdClaiming=:o','ExpressionAttributeValues':{':o':{'S':offer_id}}}}
     ddb_client.transact_write_items(TransactItems=[
-      {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':entry['PK']},'SK':{'S':entry['SK']}},'UpdateExpression':'SET #s=:accepted,offerStatus=:accepted,acceptedAt=if_not_exists(acceptedAt,:now),updatedAt=:now','ConditionExpression':'#s=:offered AND offerId=:offer','ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':{':accepted':{'S':'ACCEPTED'},':offered':{'S':'OFFERED'},':offer':{'S':offer_id},':now':{'S':now().isoformat()}}}},
+      {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':entry['PK']},'SK':{'S':entry['SK']}},'UpdateExpression':'SET #s=:accepted,offerStatus=:accepted,acceptedAt=if_not_exists(acceptedAt,:now),updatedAt=:now','ConditionExpression':'#s=:offered AND offerId=:offer'+(' AND claimInProgress=:offer' if entry.get('multiOffer') else ''),'ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':{':accepted':{'S':'ACCEPTED'},':offered':{'S':'OFFERED'},':offer':{'S':offer_id},':now':{'S':now().isoformat()}}}},
       {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':f"PATIENT#{patient}"},'SK':{'S':'META'}},'UpdateExpression':'SET activeWaitlistCount=activeWaitlistCount-:one','ConditionExpression':'activeWaitlistCount >= :one','ExpressionAttributeValues':{':one':{'N':'1'}}}},
-      {'Delete':{'TableName':waitlist.name,'Key':{'PK':{'S':f"PATIENT#{patient}"},'SK':{'S':f"SLOT#{entry['slotId']}"}}}}])
+      {'Delete':{'TableName':waitlist.name,'Key':{'PK':{'S':f"PATIENT#{patient}"},'SK':{'S':f"SLOT#{entry['slotId']}"}}}}]+([] if entry.get("multiOffer") else [tx_hold]))
 
 def accept_offer(event,cid):
     patient=identity(event); offer_id=(event.get('pathParameters') or {}).get('offerId')
@@ -291,10 +334,13 @@ def accept_offer(event,cid):
     if e.get('status')!='OFFERED': raise ApiError(409,'This offer is no longer active')
     if offer_is_expired(e['offerExpiresAt'],now()): raise ApiError(409,'Offer expired')
     try:
-        slots.update_item(Key={'doctorId':e['doctorId'],'slotKey':e['slotKey']},UpdateExpression='SET bookedCount=bookedCount+:one, #v=#v+:one REMOVE holdOfferId,holdPatientId,holdExpiresAt',ConditionExpression='#st=:available AND holdOfferId=:offer AND holdPatientId=:patient AND holdExpiresAt>:now AND bookedCount < #cap',ExpressionAttributeNames={'#v':'version','#st':'status','#cap':'capacity'},ExpressionAttributeValues={':one':1,':offer':offer_id,':patient':patient,':now':now().isoformat(),':available':'AVAILABLE'})
+        if e.get("multiOffer"): multi_claim(e)
+        else:
+            slots.update_item(Key={'doctorId':e['doctorId'],'slotKey':e['slotKey']},UpdateExpression='SET bookedCount=bookedCount+:one, #v=#v+:one,holdClaiming=:offer',ConditionExpression='#st=:available AND holdOfferId=:offer AND holdPatientId=:patient AND holdExpiresAt>:now AND bookedCount < #cap AND attribute_not_exists(holdClaiming)',ExpressionAttributeNames={'#v':'version','#st':'status','#cap':'capacity'},ExpressionAttributeValues={':one':1,':offer':offer_id,':patient':patient,':now':now().isoformat(),':available':'AVAILABLE'})
     except ClientError: raise ApiError(409,'Offer is no longer available')
-    conn=db(); appointment_id=None; committed=False
+    conn=None; appointment_id=None; committed=False
     try:
+        conn=db()
         with conn.cursor() as cur:
             slot_item=slots.get_item(Key={'doctorId':e['doctorId'],'slotKey':e['slotKey']},ConsistentRead=True).get('Item')
             if not slot_item: raise RuntimeError('Slot metadata missing in DynamoDB')
@@ -308,6 +354,7 @@ def accept_offer(event,cid):
             cur.execute("INSERT INTO event_outbox(event_id,aggregate_type,aggregate_id,event_type,payload,status) VALUES(%s,'APPOINTMENT',%s,'AppointmentBooked',%s,'PENDING')",(uuid.uuid4().hex,str(appointment_id),json.dumps(payload)))
         conn.commit(); committed=True
         metric('AppointmentsBooked')
+        updated_slot=slot_item
         if int(updated_slot.get('capacity',0))>0:
             metric('SlotUtilisationPercent',round((int(updated_slot.get('bookedCount',0))/int(updated_slot['capacity']))*100,2),unit='Percent')
         _finalize_accepted_entry(e,patient,offer_id)
@@ -317,9 +364,12 @@ def accept_offer(event,cid):
         except Exception: pass
         if not committed:
             # Restore the offer hold if RDS did not commit. The same offer can be retried until expiry.
-            slots.update_item(Key={'doctorId':e['doctorId'],'slotKey':e['slotKey']},UpdateExpression='SET bookedCount=bookedCount-:one,#v=#v+:one,holdOfferId=:offer,holdPatientId=:patient,holdExpiresAt=:expiry',ConditionExpression='bookedCount>=:one',ExpressionAttributeNames={'#v':'version'},ExpressionAttributeValues={':one':1,':offer':offer_id,':patient':patient,':expiry':e['offerExpiresAt']})
+            if e.get("multiOffer"): multi_claim(e,restore=True)
+            else:
+                slots.update_item(Key={'doctorId':e['doctorId'],'slotKey':e['slotKey']},UpdateExpression='SET bookedCount=bookedCount-:one,#v=#v+:one,holdOfferId=:offer,holdPatientId=:patient,holdExpiresAt=:expiry REMOVE holdClaiming',ConditionExpression='bookedCount>=:one AND holdClaiming=:offer',ExpressionAttributeNames={'#v':'version'},ExpressionAttributeValues={':one':1,':offer':offer_id,':patient':patient,':expiry':e['offerExpiresAt']})
         raise
-    finally: conn.close()
+    finally:
+        if conn: conn.close()
 
 def expire_offers(event,cid):
     # TTL is cleanup only. The minute sweeper performs the business transition and seat release.
@@ -327,12 +377,19 @@ def expire_offers(event,cid):
     expired_filter=Attr('status').eq('OFFERED') & Attr('offerExpiresAt').lt(now_iso)
     notification_retry_filter=Attr('status').eq('EXPIRED') & Attr('notificationPending').eq(True)
     promotion_retry_filter=Attr('status').eq('EXPIRED') & Attr('promotionPending').eq(True)
-    kwargs={'FilterExpression':expired_filter | notification_retry_filter | promotion_retry_filter}
+    kwargs={'FilterExpression':expired_filter | notification_retry_filter | promotion_retry_filter | Attr('entityType').eq('WAITLIST_NOTICE') | Attr('status').eq('WAITING') | (Attr('status').eq('OFFERED') & Attr('notificationPending').eq(True))}
     expired=0
     while True:
         page=waitlist.scan(**kwargs)
         for e in page.get('Items',[]):
             try:
+                if e.get('entityType')=='WAITLIST_NOTICE':
+                    publish(e['kind'],json.loads(e['payload']),cid)
+                    waitlist.delete_item(Key={'PK':e['PK'],'SK':e['SK']})
+                    continue
+                if e.get('status')=='WAITING' or (e.get('status')=='OFFERED' and not offer_is_expired(e['offerExpiresAt'],now())):
+                    promote(e,cid)
+                    continue
                 if e.get('status')=='EXPIRED':
                     if e.get('notificationPending'):
                         publish('WaitlistHoldOfferExpired',{'offerId':e['offerId'],'patientId':e['patientId'],'slotId':e['slotId'],'eventId':e.get('notificationEventId') or f"WaitlistHoldOfferExpired#{e['offerId']}"},cid)
@@ -341,10 +398,20 @@ def expire_offers(event,cid):
                         promote({'doctorId':e['doctorId'],'slotId':e['slotId'],'slotKey':e['slotKey']},cid)
                         waitlist.update_item(Key={'PK':e['PK'],'SK':e['SK']},UpdateExpression='SET promotionPending=:false',ExpressionAttributeValues={':false':False})
                     continue
+                sl=slots.get_item(Key={'doctorId':e['doctorId'],'slotKey':e['slotKey']},ConsistentRead=True).get('Item',{})
+                if sl.get('holdClaiming')==e['offerId'] or e.get('claimInProgress')==e['offerId']:
+                    conn=db()
+                    try:
+                        with conn.cursor() as cur:
+                            cur.execute('SELECT appointment_id FROM appointments WHERE idempotency_key=%s AND patient_id=%s',(f"WAITLIST#{e['offerId']}",int(e['patientId'])))
+                            if cur.fetchone(): _finalize_accepted_entry(e,e['patientId'],e['offerId'])
+                            else: log.warning('Unresolved waitlist claim offer=%s',e['offerId'])
+                    finally: conn.close()
+                    continue
                 patient=e['patientId']; event_id=f"WaitlistHoldOfferExpired#{e['offerId']}"
                 ddb_client.transact_write_items(TransactItems=[
-                  {'Update':{'TableName':slots.name,'Key':{'doctorId':{'S':e['doctorId']},'slotKey':{'S':e['slotKey']}},'UpdateExpression':'REMOVE holdOfferId,holdPatientId,holdExpiresAt','ConditionExpression':'holdOfferId=:o AND holdPatientId=:p','ExpressionAttributeValues':{':o':{'S':e['offerId']},':p':{'S':patient}}}},
-                  {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':e['PK']},'SK':{'S':e['SK']}},'UpdateExpression':'SET #s=:expired,offerStatus=:expired,updatedAt=:now,notificationPending=:true,promotionPending=:true,notificationEventId=:eventId','ConditionExpression':'#s=:offered AND offerId=:o','ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':{':expired':{'S':'EXPIRED'},':offered':{'S':'OFFERED'},':o':{'S':e['offerId']},':now':{'S':now_iso},':true':{'BOOL':True},':eventId':{'S':event_id}}}},
+                  multi_slot_update(e,"release") if e.get("multiOffer") else {'Update':{'TableName':slots.name,'Key':{'doctorId':{'S':e['doctorId']},'slotKey':{'S':e['slotKey']}},'UpdateExpression':'REMOVE holdOfferId,holdPatientId,holdExpiresAt','ConditionExpression':'holdOfferId=:o AND holdPatientId=:p AND attribute_not_exists(holdClaiming)','ExpressionAttributeValues':{':o':{'S':e['offerId']},':p':{'S':patient}}}},
+                  {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':e['PK']},'SK':{'S':e['SK']}},'UpdateExpression':'SET #s=:expired,offerStatus=:expired,updatedAt=:now,notificationPending=:true,promotionPending=:true,notificationEventId=:eventId','ConditionExpression':'#s=:offered AND offerId=:o AND attribute_not_exists(claimInProgress)','ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':{':expired':{'S':'EXPIRED'},':offered':{'S':'OFFERED'},':o':{'S':e['offerId']},':now':{'S':now_iso},':true':{'BOOL':True},':eventId':{'S':event_id}}}},
                   {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':f'PATIENT#{patient}'},'SK':{'S':'META'}},'UpdateExpression':'SET activeWaitlistCount=activeWaitlistCount-:one','ConditionExpression':'activeWaitlistCount >= :one','ExpressionAttributeValues':{':one':{'N':'1'}}}},
                   {'Delete':{'TableName':waitlist.name,'Key':{'PK':{'S':f"PATIENT#{patient}"},'SK':{'S':f"SLOT#{e['slotId']}"}}}}
                 ])
@@ -353,9 +420,9 @@ def expire_offers(event,cid):
                 promote({'doctorId':e['doctorId'],'slotId':e['slotId'],'slotKey':e['slotKey']},cid)
                 waitlist.update_item(Key={'PK':e['PK'],'SK':e['SK']},UpdateExpression='SET promotionPending=:false',ExpressionAttributeValues={':false':False})
                 expired+=1; metric('OffersExpired')
-            except ClientError as exc:
-                # A concurrent leave/accept already changed the offer; the transaction prevents double decrement.
-                log.info('Offer expiry skipped due to concurrent state change offerId=%s code=%s',e.get('offerId'),exc.response.get('Error',{}).get('Code'))
+            except Exception as exc:
+                log.exception('Waitlist sweep item failed; will retry')
+                continue
         if not page.get('LastEvaluatedKey'): break
         kwargs['ExclusiveStartKey']=page['LastEvaluatedKey']
     return {'expired':expired}
@@ -374,66 +441,110 @@ def email_for(cur, user_id):
 
 def email_content(kind,detail):
     slot=detail.get('slotId') or 'your selected slot'
-    start=detail.get('startTimeUTC') or detail.get('start_time_utc') or 'as shown in your MediSlot dashboard'
+    start=ist(detail.get('startTimeUTC') or detail.get('start_time_utc'))
+    if kind=='WaitlistJoined': return 'MediSlot waitlist joined', f'You have joined the waitlist for slot {slot}. We will notify you if an offer is available.'
+    if kind=='WaitlistLeft': return 'MediSlot waitlist left', f'You have left the waitlist for slot {slot}.'
     if kind=='AppointmentBooked':
-        return 'MediSlot appointment confirmed', f"Your appointment has been confirmed.\nSlot: {slot}\nStart (UTC): {start}\nOpen MediSlot to view the full appointment details."
+        return 'MediSlot appointment confirmed', f"Your appointment has been confirmed.\nSlot: {slot}\nStart (IST): {start}\nOpen MediSlot to view the full appointment details."
     if kind=='AppointmentRescheduled':
-        return 'MediSlot appointment rescheduled', f"Your appointment has been successfully rescheduled.\nNew slot: {slot}\nStart (UTC): {start}\nOpen MediSlot to view the updated appointment."
+        return 'MediSlot appointment rescheduled', f"Your appointment has been successfully rescheduled.\nNew slot: {slot}\nStart (IST): {start}\nOpen MediSlot to view the updated appointment."
     if kind=='AppointmentCancelledByPatient':
         return 'MediSlot appointment cancelled', f"An appointment was cancelled by the patient.\nSlot: {slot}\nOpen MediSlot for the appointment and refund details."
     if kind=='AppointmentCancelledByDoctor':
-        return 'MediSlot appointment cancelled by doctor', f"Your doctor cancelled the appointment.\nSlot: {slot}\nA full refund is recorded according to MediSlot policy. Open MediSlot for details."
+        return 'MediSlot appointment cancelled by doctor', f"Your doctor cancelled the appointment.\nSlot: {slot}\nOpen MediSlot for refund details."
     if kind=='WaitlistHoldOfferIssued':
-        return 'MediSlot waitlist offer available', f"A seat is available for your waitlisted slot.\nSlot: {slot}\nOffer expires at: {detail.get('expiresAt','15 minutes after issue')}.\nSign in to MediSlot and accept the offer before it expires."
+        return 'MediSlot waitlist offer available', f"A seat is available for your waitlisted slot.\nSlot: {slot}\nOffer expires at: {ist(detail.get('expiresAt'))}.\nSign in to MediSlot and accept the offer before it expires."
     if kind=='WaitlistHoldOfferExpired':
-        return 'MediSlot waitlist offer expired', f"Your exclusive waitlist offer for slot {slot} has expired. The seat has been released to the next eligible patient."
+        return 'MediSlot waitlist offer expired', f"Your exclusive waitlist offer for slot {slot} has expired. The seat is no longer reserved for you."
     if kind=='Reminder24H':
-        return 'MediSlot appointment reminder — 24 hours', f"This is a reminder that you have an appointment in approximately 24 hours.\nSlot: {slot}\nStart (UTC): {start}\nPlease open MediSlot to review the details."
+        return 'MediSlot appointment reminder — 24 hours', f"This is a reminder that you have an appointment in approximately 24 hours.\nSlot: {slot}\nStart (IST): {start}\nPlease open MediSlot to review the details."
     if kind=='Reminder2H':
-        return 'MediSlot appointment reminder — 2 hours', f"This is a reminder that you have an appointment in approximately 2 hours.\nSlot: {slot}\nStart (UTC): {start}\nPlease open MediSlot to review the details."
+        return 'MediSlot appointment reminder — 2 hours', f"This is a reminder that you have an appointment in approximately 2 hours.\nSlot: {slot}\nStart (IST): {start}\nPlease open MediSlot to review the details."
     return f'MediSlot notification: {kind}', json.dumps(detail,default=str)
+
+def ist(value):
+    if not value: return 'See MediSlot dashboard'
+    try:
+        value=dt.datetime.fromisoformat(str(value).replace('Z','+00:00'))
+        if value.tzinfo is None: value=value.replace(tzinfo=dt.timezone.utc)
+        return value.astimezone(dt.timezone(dt.timedelta(hours=5,minutes=30))).strftime('%d %b %Y, %I:%M %p IST')
+    except ValueError: return 'See MediSlot dashboard'
+
+def render_email(kind,detail):
+    subject,message=email_content(kind,detail)
+    if detail.get('role')=='DOCTOR':
+        subject={'AppointmentBooked':'MediSlot new patient appointment','AppointmentRescheduled':'MediSlot patient appointment rescheduled','AppointmentCancelledByPatient':'MediSlot patient appointment cancelled'}.get(kind,subject)
+        message={'AppointmentBooked':'A patient has booked an appointment with you.', 'AppointmentRescheduled':'A patient has rescheduled an appointment with you.', 'AppointmentCancelledByPatient':'A patient has cancelled an appointment with you.'}.get(kind,message)
+    fields=[('Appointment ID',detail.get('appointmentId')),('Patient',detail.get('patientName')),('Doctor',detail.get('doctorName')),('Specialization',detail.get('specialization')),('Consultation',detail.get('consultation')),('Start',ist(detail.get('startTimeUTC'))),('End',ist(detail.get('endTimeUTC')) if detail.get('endTimeUTC') else None),('Fee (INR)',detail.get('fee')),('Refund (INR)',detail.get('refund')),('Queue position at joining',detail.get('position')),('Previous slot',detail.get('oldSlotId')),('Previous time',ist(detail.get('oldStartTimeUTC')) if detail.get('oldStartTimeUTC') else None),('Offer expires',ist(detail.get('expiresAt')) if detail.get('expiresAt') else None)]
+    fields=[(k,str(v)) for k,v in fields if v is not None]
+    greeting='Dear '+str(detail.get('recipientName') or 'MediSlot user')+','
+    text=greeting+'\n\n'+message+'\n\n'+'\n'.join(k+': '+v for k,v in fields)+'\n\nTeam MediSlot'
+    esc=html.escape
+    rows=''.join(f'<tr><td style="padding:8px;color:#475569">{esc(k)}</td><td style="padding:8px">{esc(v)}</td></tr>' for k,v in fields)
+    portal=os.environ.get('PORTAL_URL','')
+    link=f'<p><a href="{esc(portal,quote=True)}" style="background:#087f80;color:white;padding:12px;text-decoration:none">Open MediSlot</a></p>' if portal.startswith('https://') else ''
+    if link: text+='\n'+portal
+    markup=f'<html><body style="font-family:Arial;color:#172b35"><div style="max-width:600px;margin:auto;border:1px solid #ddd"><h1 style="background:#087f80;color:white;padding:24px">MediSlot</h1><div style="padding:24px"><h2>{esc(subject)}</h2><p>{esc(greeting)}</p><p>{esc(message).replace(chr(10),"<br>")}</p><table style="width:100%;background:#f1f5f9">{rows}</table><p>Open MediSlot to manage your appointment.</p>{link}<p>Team MediSlot</p></div></div></body></html>'
+    return subject,text,markup
 
 def send_once(dispatch_id, kind, recipient, detail):
     sender=param('ses-sender-email')
     if '@' not in sender or sender.startswith('CONFIGURE_'):
         raise RuntimeError('Configure a verified SES sender email in SSM before enabling notifications')
+    subject,message,markup=render_email(kind,detail)
     if not claim_dispatch(dispatch_id,kind,recipient): return False
     try:
-        subject,message=email_content(kind,detail)
-        ses.send_email(FromEmailAddress=sender,Destination={'ToAddresses':[recipient]},Content={'Simple':{'Subject':{'Data':subject},'Body':{'Text':{'Data':message}}}})
+        ses.send_email(FromEmailAddress=sender,Destination={'ToAddresses':[recipient]},Content={'Simple':{'Subject':{'Data':subject},'Body':{'Text':{'Data':message,'Charset':'UTF-8'},'Html':{'Data':markup,'Charset':'UTF-8'}}}})
         dispatches.update_item(Key={'dispatchId':dispatch_id},UpdateExpression='SET #s=:sent,sentAt=:now',ExpressionAttributeNames={'#s':'status'},ExpressionAttributeValues={':sent':'SENT',':now':now().isoformat()})
         return True
     except Exception as exc:
         # An uncertain SES result is terminal UNKNOWN: do not risk a duplicate send.
-        dispatches.update_item(Key={'dispatchId':dispatch_id},UpdateExpression='SET #s=:unknown,lastError=:err',ExpressionAttributeNames={'#s':'status'},ExpressionAttributeValues={':unknown':'UNKNOWN',':err':str(exc)[:500]})
-        metric('NotificationSendUnknown')
+        dispatches.update_item(Key={'dispatchId':dispatch_id},UpdateExpression='SET #s=:unknown,lastError=:err',ExpressionAttributeNames={'#s':'status'},ExpressionAttributeValues={':unknown':'FAILED' if isinstance(exc,ClientError) and exc.response.get('ResponseMetadata',{}).get('HTTPStatusCode',500)<500 else 'UNKNOWN',':err':str(exc)[:500]})
+        log.error('Notification dispatch failed id=%s type=%s',dispatch_id,kind)
+        metric('NotificationSendFailed' if isinstance(exc,ClientError) and exc.response.get('ResponseMetadata',{}).get('HTTPStatusCode',500)<500 else 'NotificationSendUnknown')
         return False
 
 def notify(event,cid):
     detail=event.get('detail') or {}; kind=event.get('detail-type') or event.get('DetailType')
+    if kind=='WaitlistHoldOfferIssued' and detail.get('expiresAt') and offer_is_expired(detail['expiresAt'],now()): return {'sent':0,'recipients':0}
     conn=db(); recipients=[]
     try:
         with conn.cursor() as cur:
             appointment_id=detail.get('appointmentId') or detail.get('appointment_id')
             if appointment_id:
-                cur.execute("SELECT patient_id,doctor_id,slot_id,start_time_utc FROM appointments WHERE appointment_id=%s FOR UPDATE",(appointment_id,)); ap=cur.fetchone()
+                cur.execute("SELECT patient_id,doctor_id,slot_id,start_time_utc,fee FROM appointments WHERE appointment_id=%s",(appointment_id,)); ap=cur.fetchone()
                 if ap:
-                    detail.setdefault('slotId',ap['slot_id'])
-                    detail.setdefault('startTimeUTC',ap['start_time_utc'].isoformat() if ap['start_time_utc'] else None)
+                    detail.setdefault('slotId',detail.get('slot_id') or ap['slot_id'])
+                    detail.setdefault('startTimeUTC',detail.get('start_time_utc') or (ap['start_time_utc'].isoformat() if ap['start_time_utc'] else None))
+                    detail.setdefault('patientId',ap['patient_id']); detail.setdefault('doctorId',ap['doctor_id']); detail.setdefault('fee',ap['fee'])
                     patient_mail=email_for(cur,ap['patient_id']); doctor_mail=email_for(cur,ap['doctor_id'])
                     if kind in ('AppointmentBooked','AppointmentRescheduled'):
-                        recipients=[x for x in (patient_mail,doctor_mail) if x]
+                        recipients=[(x,r) for x,r in ((patient_mail,'PATIENT'),(doctor_mail,'DOCTOR')) if x]
                     elif kind=='AppointmentCancelled':
-                        recipients=[patient_mail] if detail.get('actor')=='DOCTOR' else [x for x in (patient_mail,doctor_mail) if x]
+                        recipients=([(patient_mail,'PATIENT')] if patient_mail else []) if detail.get('actor')=='DOCTOR' else [(x,r) for x,r in ((patient_mail,'PATIENT'),(doctor_mail,'DOCTOR')) if x]
                         kind='AppointmentCancelledByDoctor' if detail.get('actor')=='DOCTOR' else 'AppointmentCancelledByPatient'
             elif detail.get('patientId') or detail.get('patient_id'):
-                mail=email_for(cur,detail.get('patientId') or detail.get('patient_id')); recipients=[mail] if mail else []
+                mail=email_for(cur,detail.get('patientId') or detail.get('patient_id')); recipients=[(mail,"PATIENT")] if mail else []
+            if detail.get('slotId'):
+                try:
+                    sl=find_slot(detail['slotId'],detail.get('doctorId'))
+                    detail.setdefault('doctorId',sl['doctorId']); detail.setdefault('startTimeUTC',sl.get('startTimeUTC')); detail['endTimeUTC']=sl.get('endTimeUTC')
+                    cur.execute('SELECT name,fee FROM consultation_types WHERE consultation_type_id=%s',(sl.get('consultationTypeId'),)); ct=cur.fetchone() or {}; detail['consultation']=ct.get('name'); detail.setdefault('fee',ct.get('fee'))
+                except ApiError: pass
+            for role in ('patient','doctor'):
+                if detail.get(role+'Id'):
+                    cur.execute('SELECT name FROM users WHERE user_id=%s',(detail[role+'Id'],)); detail[role+'Name']=(cur.fetchone() or {}).get('name')
+            if detail.get('doctorId'):
+                cur.execute('SELECT s.specialization_name FROM doctors d JOIN specializations s ON s.specialization_id=d.specialization_id WHERE d.user_id=%s',(detail['doctorId'],)); detail['specialization']=(cur.fetchone() or {}).get('specialization_name')
+            if appointment_id and kind.startswith('AppointmentCancelled'):
+                cur.execute('SELECT refund_amount FROM refund_ledger WHERE appointment_id=%s',(appointment_id,)); detail['refund']=(cur.fetchone() or {}).get('refund_amount')
     finally: conn.close()
+    if detail.get('reminderAppointmentId'): detail['appointmentId']=detail['reminderAppointmentId']
     sent=0
-    for recipient in recipients:
+    for recipient,role in recipients:
         identity=detail.get('eventId') or event.get('eventId') or detail.get('appointmentId') or detail.get('appointment_id') or detail.get('offerId') or detail.get('reminderKey')
         did=dispatch_id(identity,kind,recipient)
-        sent += bool(send_once(did,kind,recipient,detail))
+        sent += bool(send_once(did,kind,recipient,{**detail,"role":role,"recipientName":detail.get(role.lower()+"Name")}))
     metric('NotificationsDispatched',sent); return {'sent':sent,'recipients':len(recipients)}
 
 def reminder_dispatch(event,cid):
@@ -448,8 +559,10 @@ def reminder_dispatch(event,cid):
             for label,ap in due:
                 recipient=email_for(cur,ap['patient_id'])
                 if not recipient: continue
-                did=dispatch_id(ap['appointment_id'],f'REMINDER_{label}',ap['patient_id'])
-                sent += bool(send_once(did,f"Reminder{label}",recipient,{'appointmentId':ap['appointment_id'],'slotId':ap['slot_id'],'startTimeUTC':ap['start_time_utc'].isoformat()}))
+                cur.execute("SELECT status,start_time_utc FROM appointments WHERE appointment_id=%s",(ap['appointment_id'],)); latest=cur.fetchone()
+                if not latest or latest['status']!='CONFIRMED' or latest['start_time_utc']!=ap['start_time_utc']: continue
+                result=notify({'detail-type':f'Reminder{label}','detail':{'patientId':ap['patient_id'],'doctorId':ap['doctor_id'],'slotId':ap['slot_id'],'startTimeUTC':ap['start_time_utc'].isoformat(),'reminderAppointmentId':ap['appointment_id'],'eventId':f"{ap['appointment_id']}#{ap['start_time_utc'].isoformat()}#{label}"}},cid)
+                sent += result['sent']
         metric('NotificationsDispatched',sent); return {'examined':len(due),'sent':sent}
     finally: conn.close()
 
@@ -477,6 +590,7 @@ def reschedule_start(event,cid):
             if not allowed: raise ApiError(409, {'NOT_CONFIRMED':'Only confirmed appointments can be rescheduled','LIMIT_REACHED':'Reschedule limit reached','CUTOFF_REACHED':'Rescheduling is closed within the cutoff'}[reason])
         if str(target_slot_id)==str(ap['slot_id']): raise ApiError(409,'Choose a different target slot')
         target=find_slot(target_slot_id,ap['doctor_id']); original=find_slot(ap['slot_id'],ap['doctor_id'])
+        public_claim_guard(target)
         target_start=dt.datetime.fromisoformat(str(target['startTimeUTC']).replace('Z','+00:00'))
         if target_start <= now(): raise ApiError(409,'Target slot is in the past')
         saga_id=uuid.uuid4().hex
@@ -521,13 +635,13 @@ def saga_task(event,cid):
             raise RuntimeError(f'Saga slot lookup failed: {exc.message}') from exc
     def marker_exists(step):
         return bool(waitlist.get_item(Key=saga_marker(saga,step),ConsistentRead=True).get('Item'))
-    def atomic_slot_step(step, key, update, condition, names, values):
+    def atomic_slot_step(step, key, update, condition, names, values, guard=None):
         if marker_exists(step): return
         try:
             ddb_client.transact_write_items(TransactItems=[
               {'Put':{'TableName':waitlist.name,'Item':{'PK':{'S':f'SAGA#{saga}'},'SK':{'S':f'STEP#{step}'},'entityType':{'S':'SAGA_MARKER'},'ttlExpiresAt':{'N':str(ttl(86400*7))}},'ConditionExpression':'attribute_not_exists(PK)'}},
               {'Update':{'TableName':slots.name,'Key':{'doctorId':{'S':str(key['doctorId'])},'slotKey':{'S':str(key['slotKey'])}},'UpdateExpression':update,'ConditionExpression':condition,'ExpressionAttributeNames':names,'ExpressionAttributeValues':values}}
-            ])
+            ] + ([guard] if guard else []))
         except ClientError as exc:
             if exc.response['Error']['Code']=='TransactionCanceledException' and marker_exists(step): return
             raise
@@ -536,7 +650,9 @@ def saga_task(event,cid):
             metric('SlotUtilisationPercent',round((int(current.get('bookedCount',0))/int(current['capacity']))*100,2),unit='Percent')
     if op=='claim_target':
         t=slot(d['targetSlotId']); d['targetSlotKey']=t['slotKey']
-        atomic_slot_step('CLAIM_TARGET',{'doctorId':doctor,'slotKey':t['slotKey']},'SET bookedCount=bookedCount+:one,#v=#v+:one','#st=:available AND bookedCount < #cap AND attribute_not_exists(holdOfferId)',{'#v':'version','#st':'status','#cap':'capacity'},{':one':{'N':'1'},':available':{'S':'AVAILABLE'}})
+        if not marker_exists('CLAIM_TARGET'):
+            guard, limit = public_claim_guard(t)
+            atomic_slot_step('CLAIM_TARGET',{'doctorId':doctor,'slotKey':t['slotKey']},'SET bookedCount=bookedCount+:one,#v=#v+:one','#st=:available AND bookedCount=:booked AND #cap=:capacity AND #v=:version AND bookedCount < :limit AND '+('holdOfferId=:hold' if t.get('holdOfferId') else 'attribute_not_exists(holdOfferId)'),{'#v':'version','#st':'status','#cap':'capacity'},{':one':{'N':'1'},':available':{'S':'AVAILABLE'},':booked':{'N':str(t.get('bookedCount',0))},':capacity':{'N':str(t['capacity'])},':version':{'N':str(t['version'])},':limit':{'N':str(limit)},**({':hold':{'S':t['holdOfferId']}} if t.get('holdOfferId') else {})},guard)
         d['targetClaimed']=True; return d
     if op=='release_original':
         orig=slot(d['originalSlotId']); d['originalSlotKey']=orig['slotKey']
@@ -546,7 +662,7 @@ def saga_task(event,cid):
         conn=db()
         try:
             with conn.cursor() as cur:
-                payload={'appointmentId':appointment,'patientId':d['patientId'],'doctorId':doctor,'slotId':d['targetSlotId'],'correlationId':d.get('correlationId',cid)}
+                payload={'appointmentId':appointment,'patientId':d['patientId'],'doctorId':doctor,'slotId':d['targetSlotId'],'oldSlotId':d['originalSlotId'],'oldStartTimeUTC':find_slot(d['originalSlotId'],doctor)['startTimeUTC'],'startTimeUTC':find_slot(d['targetSlotId'],doctor)['startTimeUTC'],'eventId':f'RESCHEDULE#{saga}','correlationId':d.get('correlationId',cid)}
                 try:
                     cur.execute("INSERT INTO event_outbox(event_id,aggregate_type,aggregate_id,event_type,payload,status) VALUES(%s,'APPOINTMENT',%s,'AppointmentRescheduled',%s,'PENDING')",(f"RESCHEDULE#{saga}",str(appointment),json.dumps(payload)))
                     freed_payload={'appointmentId':appointment,'patientId':d['patientId'],'doctorId':doctor,'slotId':d['originalSlotId'],'slotKey':d['originalSlotKey'],'correlationId':d.get('correlationId',cid)}

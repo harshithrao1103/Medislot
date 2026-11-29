@@ -37,9 +37,13 @@
       const seconds = Math.max(0, Math.floor((expiry - Date.now()) / 1000));
       const mins = Math.floor(seconds / 60);
       const secs = seconds % 60;
+      const accept = node.nextElementSibling?.querySelector('button');
+      if (accept) accept.disabled = !seconds;
       node.textContent = seconds ? `Time remaining: ${mins}m ${secs}s` : 'Offer expired — refresh to see the next status';
     });
     update(); window.setInterval(update, 1000);
+    let submitting=false; document.addEventListener("submit",()=>{submitting=true;});
+    window.setInterval(()=>{if(!submitting && !document.hidden && !document.querySelector("form:focus-within")) location.reload();},30000);
   })();
   </script>
 </section>

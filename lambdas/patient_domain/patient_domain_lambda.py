@@ -587,6 +587,7 @@ def slots(doctor_id, event, correlation):
     # Patient-specific visibility and capacity rules remain in this function.
     raw_slots = get_doctor_slots(doctor_id, first_utc, last_utc)
     items = []
+    queue = boto3.resource('dynamodb').Table(os.environ['WAITLIST_TABLE'])
 
     for slot in raw_slots:
         # Accept only patient-visible statuses.
@@ -622,7 +623,14 @@ def slots(doctor_id, event, correlation):
         # Calculate available capacity.
         capacity = int(slot.get("capacity", 0))
         booked_count = int(slot.get("bookedCount", 0))
-        free_seats = max(0, capacity - booked_count)
+        query={'KeyConditionExpression':Key('PK').eq('SLOT#'+str(slot['slotId'])) & Key('SK').begins_with('ENTRY#'),'ConsistentRead':True}
+        active=0
+        while True:
+            page=queue.query(**query)
+            active+=sum(e.get('status') in ('WAITING','OFFERED') for e in page.get('Items',[]))
+            if not page.get('LastEvaluatedKey'): break
+            query['ExclusiveStartKey']=page['LastEvaluatedKey']
+        free_seats = max(0, capacity - booked_count - max(active,(int(slot.get("reservedCount",0))+int(bool(slot.get("holdOfferId"))))))
 
         # Keep fully booked slots visible to patients. The UI marks them as
         # unavailable; the booking API remains the final capacity guard.
@@ -637,6 +645,7 @@ def slots(doctor_id, event, correlation):
                 "capacity": int(slot["capacity"]),
                 "bookedCount": booked_count,
                 "freeSeats": free_seats,
+                "reservedSeats": int(slot.get("reservedCount",0))+int(bool(slot.get("holdOfferId"))),
             }
         )
 

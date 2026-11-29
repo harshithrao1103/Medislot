@@ -245,43 +245,32 @@ def _reserve_seat(doctor_id, slot):
         version = int(current.get("version", 0))
 
                 # Reject the booking when the slot has no remaining capacity.
-        if capacity < 1 or booked >= capacity:
+        queue = boto3.resource('dynamodb').Table(os.environ['WAITLIST_TABLE'])
+        pk = 'SLOT#'+str(current['slotId'])
+        revision = int(queue.get_item(Key={'PK':pk,'SK':'META'},ConsistentRead=True).get('Item',{}).get('joinRevision',0))
+        from boto3.dynamodb.conditions import Key
+        q = {'KeyConditionExpression':Key('PK').eq(pk)&Key('SK').begins_with('ENTRY#'),'ConsistentRead':True}
+        active = 0
+        while True:
+            page=queue.query(**q)
+            active+=sum(e.get('status') in ('WAITING','OFFERED') for e in page.get('Items',[]))
+            if not page.get('LastEvaluatedKey'): break
+            q['ExclusiveStartKey']=page['LastEvaluatedKey']
+        limit=capacity-max(active,(int(current.get('reservedCount',0))+int(bool(current.get('holdOfferId')))))
+        if capacity < 1 or booked >= limit:
             _metric("BookingsRejectedFull", 1, {"Environment": os.environ.get("ENVIRONMENT", "unknown")})
             raise ApiError(409, "Slot is full")
 
         try:
                         # Conditional update prevents two patients from taking the same final seat.
-            _slots.update_item(
-                Key=slot_key,
-                UpdateExpression=(
-                    "SET bookedCount = bookedCount + :one, "
-                    "#v = #v + :one"
-                ),
-                ConditionExpression=(
-                    "#st = :available AND #v = :version "
-                    "AND bookedCount = :booked "
-                    "AND #cap = :capacity "
-                    "AND bookedCount < :capacity "
-                    "AND attribute_not_exists(holdOfferId)"
-                ),
-                ExpressionAttributeNames={
-                    "#st": "status",
-                    "#v": "version",
-                    "#cap": "capacity"
-                },
-                ExpressionAttributeValues={
-                    ":one": 1,
-                    ":available": "AVAILABLE",
-                    ":version": version,
-                    ":booked": booked,
-                    ":capacity": capacity,
-                },
-            )
+            boto3.client('dynamodb').transact_write_items(TransactItems=[
+                {'ConditionCheck':{'TableName':queue.name,'Key':{'PK':{'S':pk},'SK':{'S':'META'}},'ConditionExpression':'attribute_not_exists(joinRevision) OR joinRevision=:rev' if revision==0 else 'joinRevision=:rev','ExpressionAttributeValues':{':rev':{'N':str(revision)}}}},
+                {'Update':{'TableName':_slots.name,'Key':{k:{'S':v} for k,v in slot_key.items()},'UpdateExpression':'SET bookedCount=bookedCount+:one,#v=#v+:one','ConditionExpression':'#st=:available AND #v=:version AND bookedCount=:booked AND #cap=:capacity AND bookedCount < :limit AND '+('holdOfferId=:hold' if current.get('holdOfferId') else 'attribute_not_exists(holdOfferId)'),'ExpressionAttributeNames':{'#st':'status','#v':'version','#cap':'capacity'},'ExpressionAttributeValues':{':one':{'N':'1'},':available':{'S':'AVAILABLE'},':version':{'N':str(version)},':booked':{'N':str(booked)},':capacity':{'N':str(capacity)},':limit':{'N':str(limit)},**({':hold':{'S':current['holdOfferId']}} if current.get('holdOfferId') else {})}}}])
             _metric("SlotUtilisationPercent", round(((booked + 1) / capacity) * 100, 2), {"Environment": os.environ.get("ENVIRONMENT", "unknown")}, unit="Percent")
             return
 
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            if exc.response.get("Error", {}).get("Code") not in ("ConditionalCheckFailedException", "TransactionCanceledException"):
                 raise
 
             if attempt >= MAX_CONFLICT_RETRIES:

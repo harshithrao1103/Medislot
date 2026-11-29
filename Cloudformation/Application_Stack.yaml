@@ -1080,7 +1080,7 @@ Resources:
       EventBusName: !Sub medislot-${Environment}-appointments
       EventPattern:
         source: [medislot.appointments, medislot.milestone6]
-        detail-type: [AppointmentBooked, AppointmentRescheduled, AppointmentCancelled, WaitlistHoldOfferIssued, WaitlistHoldOfferExpired]
+        detail-type: [AppointmentBooked, AppointmentRescheduled, AppointmentCancelled, WaitlistHoldOfferIssued, WaitlistHoldOfferExpired, WaitlistJoined, WaitlistLeft]
       Targets:
         - Id: Milestone6NotificationDispatcher
           Arn: !GetAtt Milestone6Lambda.Arn
@@ -1724,6 +1724,7 @@ Resources:
       Environment:
         Variables:
           SLOTS_TABLE: !Sub medislot-${Environment}-slots
+          WAITLIST_TABLE: !Sub medislot-${Environment}-waitlist-m6
           IDEMPOTENCY_TABLE: !Sub medislot-${Environment}-idempotency
           REFUND_POLICY_PARAM: !Sub /medislot/${Environment}/appointments/refund-policy
           EVENT_BUS_NAME: !Sub medislot-${Environment}-appointments
@@ -1779,6 +1780,7 @@ Resources:
       Environment:
         Variables:
           SLOTS_TABLE: !Sub 'medislot-${Environment}-slots'
+          WAITLIST_TABLE: !Sub 'medislot-${Environment}-waitlist-m6'
           DB_HOST:
             Fn::ImportValue: !Sub medislot-${Environment}-DBEndpoint
           DB_PORT:

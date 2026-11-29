@@ -76,7 +76,7 @@
           >
             <div class="time-slot-top">
               <span class="time-slot-time">{{ slot.local_time }}</span>
-              <span class="time-slot-state">{% if slot.booked_by_current_patient %}✓ You have booked{% elif slot.free_seats > 0 %}✓ Available{% else %}Fully booked{% endif %}</span>
+              <span class="time-slot-state">{% if slot.booked_by_current_patient %}✓ You have booked{% elif slot.waitlist and slot.waitlist.offerId %}Reserved for you{% elif slot.free_seats > 0 %}✓ Available{% elif slot.reservedSeats or (slot.waitlist and slot.waitlist.count and slot.bookedCount < slot.capacity) %}Reserved{% else %}Fully booked{% endif %}</span>
             </div>
             <div class="time-slot-meta">
               {{ slot.consultation_type_name }}
@@ -84,12 +84,20 @@
               {% if slot.consultation_fee is not none %} · ₹{{ slot.consultation_fee }}{% endif %}
             </div>
             <div class="time-slot-seats">
-              {% if slot.booked_by_current_patient %}You have already booked this slot{% elif slot.free_seats > 0 %}{{ slot.free_seats }} seat{% if slot.free_seats != 1 %}s{% endif %} remaining{% else %}Fully booked · 0 seats remaining{% endif %}
+              {% if slot.booked_by_current_patient %}You have already booked this slot{% elif slot.free_seats > 0 %}{{ slot.free_seats }} seat{% if slot.free_seats != 1 %}s{% endif %} remaining{% else %}{% if slot.reservedSeats or (slot.waitlist and slot.waitlist.count and slot.bookedCount < slot.capacity) %}Reserved · 0 publicly available seats{% else %}Fully booked · 0 seats remaining{% endif %}{% endif %}
             </div>
             {% if not slot.booked_by_current_patient and slot.free_seats <= 0 and slot.waitlist is not none %}<p class="slot-waitlist-count">Waitlist: {{ slot.waitlist.count }}/{{ slot.waitlist.limit }}</p>{% endif %}
             {% if slot.booked_by_current_patient %}
             <span class="slot-book-unavailable">Your appointment is confirmed · no need to book again</span>
             <a class="patient-primary-button" href="{{ url_for('patient_appointments') }}">View appointments →</a>
+            {% elif slot.waitlist and slot.waitlist.offerId %}
+            <form method="post" action="{{ url_for('patient_waitlists') }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="action" value="accept">
+              <input type="hidden" name="offer_id" value="{{ slot.waitlist.offerId }}">
+              <p data-offer-expiry="{{ slot.waitlist.expiresAt }}" aria-live="polite"></p>
+              <button type="submit" class="patient-primary-button">Claim Reserved Seat</button>
+            </form>
             {% elif slot.free_seats > 0 %}
             <button type="button" class="slot-book-button" data-book-slot aria-pressed="false">
               Book appointment <span aria-hidden="true">→</span>
@@ -135,6 +143,17 @@
 
 <script>
 (() => {
+  function tickOffers() {
+    document.querySelectorAll('[data-offer-expiry]').forEach(el => {
+      const seconds = Math.max(0, Math.floor((Date.parse(el.dataset.offerExpiry)-Date.now())/1000));
+      el.textContent = seconds ? `${Math.floor(seconds/60)}m ${seconds%60}s remaining` : 'Offer expired';
+      el.closest('form').querySelector('button').disabled = !seconds;
+    });
+  }
+  tickOffers(); setInterval(tickOffers,1000);
+  let submitting = false;
+  document.addEventListener('submit', () => { submitting = true; });
+  setInterval(() => { if (!submitting && !document.hidden && !document.querySelector('.slot-book-button:disabled') && !document.querySelector('form:focus-within')) location.reload(); },30000);
   const cards = Array.from(document.querySelectorAll('.time-slot.is-available'));
   cards.forEach((card) => {
     const button = card.querySelector('[data-book-slot]');

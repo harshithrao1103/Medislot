@@ -1620,6 +1620,10 @@ def patient_doctor(doctor_id):
             app.logger.warning('Unable to load slot waitlist availability')
         for slot in slots:
             slot['waitlist'] = waitlist_summary.get(str(slot['slotId']))
+            if slot['waitlist'] is not None:
+                slot['freeSeats'] = max(0, int(slot.get('capacity',0))-int(slot.get('bookedCount',0))-max(int(slot.get('reservedSeats',0)),slot['waitlist']['count']))
+            else:
+                slot['freeSeats'] = 0
 
         # ----------------------------------------------------
         # 3A. IDENTIFY SLOTS ALREADY BOOKED BY THIS PATIENT
