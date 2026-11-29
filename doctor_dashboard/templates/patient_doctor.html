@@ -42,7 +42,7 @@
     <div class="slots-heading">
       <div>
         <span class="section-kicker">CHOOSE A TIME</span>
-        <h3 class="patient-section-title"><span class="title-icon">◷</span> Available slots</h3>
+        <h3 class="patient-section-title"><span class="title-icon">◷</span> Appointment slots</h3>
       </div>
       <div class="availability-legend">
         <span><i class="legend-dot available"></i> Available (seats remaining)</span>
@@ -57,12 +57,12 @@
           <span class="calendar-mark">▦</span>
           <strong>{{ date_group.list[0].local_date_label }}</strong>
         </div>
-        <div class="slot-consultation-note">Select an available time. Consultation type, duration, fee and remaining seats are shown for each slot.</div>
+        <div class="slot-consultation-note">Book an available time or join the waitlist for a fully booked slot. Consultation type, duration, fee and remaining seats are shown for each slot.</div>
         <div class="slot-grid">
           {% for slot in date_group.list %}
           <article
             class="time-slot {% if slot.booked_by_current_patient %}is-booked is-booked-by-you{% elif slot.free_seats > 0 %}is-available{% else %}is-booked{% endif %}"
-            {% if slot.booked_by_current_patient or slot.free_seats <= 0 %}aria-disabled="true"{% else %}
+            {% if slot.booked_by_current_patient %}aria-disabled="true"{% elif slot.free_seats > 0 %}
             data-slot-id="{{ slot.get('slotId', '') }}"
             data-time="{{ slot.local_time }}"
             data-date="{{ slot.local_date_label }}"
@@ -72,7 +72,7 @@
           >
             <div class="time-slot-top">
               <span class="time-slot-time">{{ slot.local_time }}</span>
-              <span class="time-slot-state">{% if slot.booked_by_current_patient %}✓ You have booked{% elif slot.free_seats > 0 %}✓ Available{% else %}Already booked{% endif %}</span>
+              <span class="time-slot-state">{% if slot.booked_by_current_patient %}✓ You have booked{% elif slot.free_seats > 0 %}✓ Available{% else %}Fully booked{% endif %}</span>
             </div>
             <div class="time-slot-meta">
               {{ slot.consultation_type_name }}
@@ -80,7 +80,7 @@
               {% if slot.consultation_fee is not none %} · ₹{{ slot.consultation_fee }}{% endif %}
             </div>
             <div class="time-slot-seats">
-              {% if slot.booked_by_current_patient %}You have already booked this slot{% elif slot.free_seats > 0 %}{{ slot.free_seats }} seat{% if slot.free_seats != 1 %}s{% endif %} remaining{% else %}Booked by another patient · 0 seats remaining{% endif %}
+              {% if slot.booked_by_current_patient %}You have already booked this slot{% elif slot.free_seats > 0 %}{{ slot.free_seats }} seat{% if slot.free_seats != 1 %}s{% endif %} remaining{% else %}Fully booked · 0 seats remaining{% endif %}
             </div>
             {% if slot.booked_by_current_patient %}
             <span class="slot-book-unavailable">Your appointment is confirmed · no need to book again</span>
@@ -89,7 +89,22 @@
               Book appointment <span aria-hidden="true">→</span>
             </button>
             {% else %}
-            <span class="slot-book-unavailable">Already booked · cannot book this slot</span>
+            {% if slot.waitlist is not none %}
+            <p>Waitlist: {{ slot.waitlist.count }}/{{ slot.waitlist.limit }}</p>
+            {% if slot.waitlist.joined %}
+            <a href="{{ url_for('patient_waitlists') }}">Joined waitlist · View my waitlists</a>
+            {% elif slot.waitlist.count >= slot.waitlist.limit %}
+            <button type="button" disabled>Waitlist full</button>
+            {% else %}
+            <form method="post" action="{{ url_for('patient_join_slot_waitlist', doctor_id=doctor_id) }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="slot_id" value="{{ slot.slotId }}">
+              <input type="hidden" name="start_date" value="{{ start }}">
+              <input type="hidden" name="end_date" value="{{ end }}">
+              <button type="submit" class="patient-primary-button">Join waitlist</button>
+            </form>
+            {% endif %}
+            {% else %}<span>Waitlist availability unavailable · refresh to retry</span>{% endif %}
             {% endif %}
           </article>
           {% endfor %}

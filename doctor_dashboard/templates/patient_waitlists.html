@@ -3,20 +3,18 @@
 <section class="card patient-appointments-page">
   <h2>My Waitlists</h2>
   <p>Join a full slot, track your place, and accept an exclusive offer before it expires.</p>
-  <form method="post" class="appointment-cancel-form">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-    <input type="hidden" name="action" value="join">
-    <label>Slot ID <input name="slot_id" required maxlength="255"></label>
-    <button type="submit">Join waitlist</button>
-  </form>
+  <p>To join a waitlist, select a fully booked slot from the doctor profile.</p>
   {% if waitlists %}
     <div class="patient-appointment-list">
     {% for item in waitlists %}
       <article class="patient-appointment-card">
-        <h3>Slot {{ item.slotId }}</h3>
+        <h3>{{ item.doctorName or ('Doctor #' ~ item.doctorId) }}</h3>
         <p>Doctor: {{ item.doctorName or ('Doctor #' ~ item.doctorId) }}</p>
         {% if item.hospitalName %}<p>{{ item.hospitalName }}</p>{% endif %}
         {% if item.startTimeUTC %}<p>Slot time (UTC): {{ item.startTimeUTC }}</p>{% endif %}
+        {% if item.endTimeUTC %}<p>Slot end (UTC): {{ item.endTimeUTC }}</p>{% endif %}
+        {% if item.consultationTypeName %}<p>Consultation: {{ item.consultationTypeName }}</p>{% endif %}
+        {% if item.position %}<p>Waitlist position: {{ item.position }}</p>{% endif %}
         <p>Joined: {{ item.joinedAt }}</p>
         <p>Status: <strong>{{ item.status }}</strong></p>
         {% if item.status == 'OFFERED' %}

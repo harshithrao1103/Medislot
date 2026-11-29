@@ -1579,6 +1579,19 @@ def patient_doctor(doctor_id):
             if slots_response.ok else []
         )
 
+        # Load slot waitlist counts in bounded batches using the existing API.
+        waitlist_summary = {}
+        full_ids = [str(x['slotId']) for x in slots if int(x.get('freeSeats', 0)) == 0]
+        try:
+            for i in range(0, len(full_ids), 20):
+                result = api('GET', '/patients/me/waitlists', params={'slot_ids': ','.join(full_ids[i:i+20])})
+                if result.ok:
+                    waitlist_summary.update(result.json().get('slotWaitlists', {}))
+        except (requests.RequestException, ValueError):
+            app.logger.warning('Unable to load slot waitlist availability')
+        for slot in slots:
+            slot['waitlist'] = waitlist_summary.get(str(slot['slotId']))
+
         # ----------------------------------------------------
         # 3A. IDENTIFY SLOTS ALREADY BOOKED BY THIS PATIENT
         # ----------------------------------------------------
@@ -1747,6 +1760,18 @@ def patient_doctor(doctor_id):
         return redirect(url_for('patient_search'))
 
 
+@app.route('/patient/doctors/<int:doctor_id>/waitlist', methods=['POST'])
+@patient_protected
+def patient_join_slot_waitlist(doctor_id):
+    slot_id = request.form.get('slot_id', '').strip()
+    try:
+        upstream = api('POST', f'/slots/{slot_id}/waitlist')
+        flash('Joined waitlist successfully' if upstream.ok else api_error(upstream))
+    except requests.RequestException:
+        flash('Waitlist service is temporarily unavailable')
+    return redirect(url_for('patient_doctor', doctor_id=doctor_id, start_date=request.form.get('start_date'), end_date=request.form.get('end_date')))
+
+
 @app.route('/patient/waitlists', methods=['GET', 'POST'])
 @patient_protected
 def patient_waitlists():
@@ -1754,10 +1779,7 @@ def patient_waitlists():
     if request.method == 'POST':
         action = request.form.get('action', '')
         try:
-            if action == 'join':
-                slot_id = request.form.get('slot_id', '').strip()
-                upstream = api('POST', f'/slots/{slot_id}/waitlist')
-            elif action == 'leave':
+            if action == 'leave':
                 slot_id = request.form.get('slot_id', '').strip()
                 upstream = api('DELETE', f'/slots/{slot_id}/waitlist')
             elif action == 'accept':
