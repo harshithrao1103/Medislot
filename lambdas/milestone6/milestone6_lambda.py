@@ -138,7 +138,7 @@ def waitlist_notice(item, kind):
     detail={k:item[k] for k in ('patientId','doctorId','slotId','entryId')}
     detail['eventId']=event_id
     if item.get('position'): detail['position']=item['position']
-    return {'Put':{'TableName':waitlist.name,'Item':{k:serialize(v) for k,v in {'PK':f"NOTICE#{event_id}",'SK':'EVENT','entityType':'WAITLIST_NOTICE','kind':kind,'payload':json.dumps(detail),'ttlExpiresAt':ttl(86400*90)}.items()}}}
+    return {'Put':{'TableName':waitlist.name,'Item':{k:serialize(v) for k,v in {'PK':f"NOTICE#{event_id}",'SK':'EVENT','entityType':'WAITLIST_NOTICE','kind':kind,'payload':json.dumps(detail, default=str),'ttlExpiresAt':ttl(86400*90)}.items()}}}
 
 def join_waitlist(event, cid):
     patient=identity(event); slot_id=(event.get('pathParameters') or {}).get('slotId')
