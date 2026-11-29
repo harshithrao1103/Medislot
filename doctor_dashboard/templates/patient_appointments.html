@@ -115,7 +115,22 @@
               <i></i>{{ appointment.get('display_status') }}
             </span>
             {% if appointment.get('is_active') %}
-              <a class="secondary-button" href="{{ url_for('patient_reschedule', appointment_id=appointment.get('appointment_id')) }}">Reschedule</a>
+              {% set used = appointment.get('reschedules_used') %}
+              {% set limit = appointment.get('max_reschedules') %}
+              <div class="appointment-reschedule-summary">
+                {% if used is none %}
+                  <button type="button" class="secondary-button" disabled>Reschedule</button>
+                  <small role="status">Unable to verify remaining reschedules.</small>
+                {% else %}
+                  <p>Reschedules used: {{ used }}/{{ limit }} · {{ [limit - used, 0]|max }} remaining</p>
+                  {% if used >= limit %}
+                    <button type="button" class="secondary-button" disabled>Reschedule</button>
+                    <p role="status">Maximum reschedule limit reached ({{ limit }}/{{ limit }}).</p>
+                  {% else %}
+                    <a class="secondary-button" href="{{ url_for('patient_reschedule', appointment_id=appointment.get('appointment_id')) }}">Reschedule</a>
+                  {% endif %}
+                {% endif %}
+              </div>
               <form method="post" class="appointment-cancel-form" onsubmit="return confirm('Cancel this appointment? The refund will follow MediSlot policy.');">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="appointment_id" value="{{ appointment.get('appointment_id') }}">

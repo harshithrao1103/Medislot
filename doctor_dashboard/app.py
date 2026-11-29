@@ -1348,6 +1348,8 @@ def patient_appointments():
                 record['_filter_date'] = None
                 record['_filter_future'] = False
 
+            record['reschedules_used'] = reschedules_used(record)
+            record['max_reschedules'] = MAX_PATIENT_RESCHEDULES
             record['is_active'] = is_active
             record['display_status'] = status.replace('_', ' ').title()
             record['refund'] = refund_by_appointment.get(str(record.get('appointment_id')))
@@ -1779,6 +1781,18 @@ def patient_waitlists():
     return render_template('patient_waitlists.html', waitlists=items)
 
 
+MAX_PATIENT_RESCHEDULES = 2
+
+
+def reschedules_used(appointment):
+    """Read the persisted count; do not assume missing data means zero."""
+    try:
+        count = int(appointment.get('reschedule_count'))
+        return count if count >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 @app.route('/patient/appointments/<int:appointment_id>/reschedule', methods=['GET', 'POST'])
 @patient_protected
 def patient_reschedule(appointment_id):
@@ -1788,6 +1802,13 @@ def patient_reschedule(appointment_id):
         if not detail_response.ok:
             flash(api_error(detail_response)); return redirect(url_for('patient_appointments'))
         detail = detail_response.json().get('appointment', detail_response.json())
+        used = reschedules_used(detail)
+        if used is None:
+            flash('Unable to verify remaining reschedules. Please try again later.')
+            return redirect(url_for('patient_appointments'))
+        if used >= MAX_PATIENT_RESCHEDULES:
+            flash('Reschedule limit reached. Maximum 2 reschedules per appointment.')
+            return redirect(url_for('patient_appointments'))
         doctor_id = detail.get('doctor_id') or detail.get('doctorId')
         if not doctor_id:
             flash('Appointment details did not include its doctor'); return redirect(url_for('patient_appointments'))

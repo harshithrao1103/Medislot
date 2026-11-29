@@ -649,10 +649,10 @@ def list_appointments(event, correlation):
     try:
         with conn.cursor() as cur:
             if role == "PATIENT":
-                cur.execute("""SELECT appointment_id,patient_id,doctor_id,slot_id,start_time_utc,status,fee,created_at
+                cur.execute("""SELECT appointment_id,patient_id,doctor_id,slot_id,start_time_utc,status,fee,created_at,reschedule_count
                                FROM appointments WHERE patient_id=%s ORDER BY start_time_utc DESC LIMIT 100""", (user_id,))
             else:
-                cur.execute("""SELECT appointment_id,patient_id,doctor_id,slot_id,start_time_utc,status,fee,created_at
+                cur.execute("""SELECT appointment_id,patient_id,doctor_id,slot_id,start_time_utc,status,fee,created_at,reschedule_count
                                FROM appointments WHERE doctor_id=%s ORDER BY start_time_utc DESC LIMIT 100""", (user_id,))
             return response(200, {"appointments": cur.fetchall()}, correlation)
     finally:
@@ -671,7 +671,7 @@ def appointment_detail(event, correlation):
         with conn.cursor() as cur:
             owner_column = "patient_id" if role == "PATIENT" else "doctor_id"
             cur.execute(
-                f"SELECT appointment_id,patient_id,doctor_id,slot_id,start_time_utc,status,fee,created_at FROM appointments WHERE appointment_id=%s AND {owner_column}=%s",
+                f"SELECT appointment_id,patient_id,doctor_id,slot_id,start_time_utc,status,fee,created_at,reschedule_count FROM appointments WHERE appointment_id=%s AND {owner_column}=%s",
                 (int(raw), user_id),
             )
             row = cur.fetchone()
