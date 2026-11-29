@@ -86,9 +86,10 @@
             <div class="time-slot-seats">
               {% if slot.booked_by_current_patient %}You have already booked this slot{% elif slot.free_seats > 0 %}{{ slot.free_seats }} seat{% if slot.free_seats != 1 %}s{% endif %} remaining{% else %}Fully booked · 0 seats remaining{% endif %}
             </div>
-            {% if slot.waitlist is not none %}<p>Waitlist: {{ slot.waitlist.count }}/{{ slot.waitlist.limit }}</p>{% endif %}
+            {% if not slot.booked_by_current_patient and slot.free_seats <= 0 and slot.waitlist is not none %}<p class="slot-waitlist-count">Waitlist: {{ slot.waitlist.count }}/{{ slot.waitlist.limit }}</p>{% endif %}
             {% if slot.booked_by_current_patient %}
             <span class="slot-book-unavailable">Your appointment is confirmed · no need to book again</span>
+            <a class="patient-primary-button" href="{{ url_for('patient_appointments') }}">View appointments →</a>
             {% elif slot.free_seats > 0 %}
             <button type="button" class="slot-book-button" data-book-slot aria-pressed="false">
               Book appointment <span aria-hidden="true">→</span>
@@ -181,6 +182,13 @@
         notice.className = 'slot-book-unavailable';
         notice.textContent = 'Your appointment is confirmed · no need to book again';
         card.appendChild(notice);
+        const waitlistCount = card.querySelector('.slot-waitlist-count');
+        if (waitlistCount) waitlistCount.remove();
+        const link = document.createElement('a');
+        link.className = 'patient-primary-button';
+        link.href = {{ url_for('patient_appointments')|tojson }};
+        link.textContent = 'View appointments →';
+        card.appendChild(link);
       } catch (error) {
         button.disabled = false;
         button.textContent = error.message || 'Booking failed — try again';
