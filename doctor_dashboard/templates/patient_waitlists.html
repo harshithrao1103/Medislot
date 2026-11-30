@@ -4,6 +4,14 @@
   <h2>My Waitlists</h2>
   <p>Join a full slot, track your place, and accept an exclusive offer before it expires.</p>
   <p>To join a waitlist, select a fully booked slot from the doctor profile.</p>
+  <form method="get" action="{{ url_for('patient_waitlists') }}" class="appointment-filters" aria-label="Filter my waitlists">
+    <div class="appointment-filter-field"><label for="wl-doctor">Doctor name</label><input id="wl-doctor" type="search" name="doctor" value="{{ filters.doctor }}" placeholder="Search doctor"></div>
+    <div class="appointment-filter-field"><label for="wl-status">Status</label><select id="wl-status" name="status"><option value="">All statuses</option>{% for value,label in [('WAITING','Waiting'),('OFFERED','Offer Available'),('ACCEPTED','Accepted'),('EXPIRED','Expired'),('LEFT','Left Waitlist')] %}<option value="{{ value }}" {% if filters.status == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
+    <div class="appointment-filter-field"><label for="wl-type">Consultation type</label><select id="wl-type" name="consultation_type"><option value="">All consultation types</option>{% for name in consultation_types %}<option value="{{ name }}" {% if filters.consultation_type == name %}selected{% endif %}>{{ name }}</option>{% endfor %}</select></div>
+    <div class="appointment-filter-field"><label for="wl-from">From date (IST)</label><input id="wl-from" type="date" name="from_date" value="{{ filters.from_date }}"></div>
+    <div class="appointment-filter-field"><label for="wl-to">To date (IST)</label><input id="wl-to" type="date" name="to_date" value="{{ filters.to_date }}"></div>
+    <div class="appointment-filter-actions"><a class="secondary-button" href="{{ url_for('patient_waitlists') }}">Reset</a><button type="submit">Apply filters</button></div>
+  </form>
   {% if waitlists %}
     <div class="patient-appointment-list">
     {% for item in waitlists %}
@@ -28,7 +36,15 @@
       </article>
     {% endfor %}
     </div>
-  {% else %}<p>You have no active or past waitlist entries.</p>{% endif %}
+    <nav class="appointments-pagination" aria-label="Waitlist pages">
+      <span>Showing {{ (page-1)*5+1 }}–{{ [page*5,total]|min }} of {{ total }}</span>
+      <div class="appointments-pagination-controls">
+        {% if page > 1 %}<a href="{{ url_for('patient_waitlists', page=page-1, **filters) }}">Previous</a>{% else %}<span class="disabled">Previous</span>{% endif %}
+        {% for number in range(1,total_pages+1) %}{% if number == page %}<span class="current" aria-current="page">{{ number }}</span>{% else %}<a href="{{ url_for('patient_waitlists', page=number, **filters) }}">{{ number }}</a>{% endif %}{% endfor %}
+        {% if page < total_pages %}<a href="{{ url_for('patient_waitlists', page=page+1, **filters) }}">Next</a>{% else %}<span class="disabled">Next</span>{% endif %}
+      </div>
+    </nav>
+  {% else %}<p>{% if filters.values()|select|list %}No waitlists match your selected filters.{% else %}You have no active or past waitlist entries.{% endif %}</p>{% endif %}
   <script>
   (() => {
     const nodes = document.querySelectorAll('.waitlist-countdown');
@@ -42,8 +58,8 @@
       node.textContent = seconds ? `Time remaining: ${mins}m ${secs}s` : 'Offer expired — refresh to see the next status';
     });
     update(); window.setInterval(update, 1000);
-    let submitting=false; document.addEventListener("submit",()=>{submitting=true;});
-    window.setInterval(()=>{if(!submitting && !document.hidden && !document.querySelector("form:focus-within")) location.reload();},30000);
+    let submitting=false; let editing=false; document.querySelector(".appointment-filters").addEventListener("input",()=>{editing=true;}); document.addEventListener("submit",()=>{submitting=true;});
+    window.setInterval(()=>{if(!submitting && !editing && !document.hidden && !document.querySelector("form:focus-within")) location.reload();},30000);
   })();
   </script>
 </section>

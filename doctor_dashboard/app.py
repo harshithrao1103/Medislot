@@ -1290,6 +1290,7 @@ def patient_appointments():
         'period': request.args.get('period', 'upcoming').strip().lower(),
         'doctor': request.args.get('doctor', '').strip(),
         'specialization': request.args.get('specialization', '').strip(),
+        'consultation_type': request.args.get('consultation_type', '').strip(),
     }
     allowed_statuses = {'', 'CONFIRMED', 'COMPLETED', 'CANCELLED', 'NO_SHOW'}
     if filters['status'] not in allowed_statuses:
@@ -1329,7 +1330,7 @@ def patient_appointments():
             flash(api_error(response))
             return render_template('patient_appointments.html', appointments=[],
                                    selected_filter=filters['period'], filters=filters,
-                                   active_count=0, past_count=0, specializations=[], page=1, per_page=10,
+                                   active_count=0, past_count=0, specializations=[], consultation_types=[], page=1, per_page=10,
                                    total_appointments=0, total_pages=1)
 
         records = response.json().get('appointments', [])
@@ -1411,6 +1412,7 @@ def patient_appointments():
         past_appointments = [x for x in appointments if not x['is_active']]
         specializations = sorted({x['_specialization'] for x in appointments if x['_specialization']})
 
+        consultation_types = sorted({x['consultation_type_name'] for x in appointments if x.get('consultation_type_name')}, key=str.casefold)
         visible = []
         for item in appointments:
             appt_date = item.get('_filter_date')
@@ -1433,11 +1435,13 @@ def patient_appointments():
                 continue
             if filters['specialization'] and filters['specialization'].casefold() != item['_specialization'].casefold():
                 continue
+            if filters['consultation_type'] and filters['consultation_type'].casefold() != str(item.get('consultation_type_name') or '').casefold():
+                continue
             visible.append(item)
 
         total_appointments = len(visible)
         total_pages = max(1, (total_appointments + per_page - 1) // per_page)
-        page = min(page, total_pages)
+        page = max(1, min(page, total_pages))
         visible = visible[(page - 1) * per_page:page * per_page]
 
         # Internal filter helpers are not needed by the template.
@@ -1450,14 +1454,14 @@ def patient_appointments():
         return render_template('patient_appointments.html', appointments=visible,
                                selected_filter=filters['period'], filters=filters,
                                active_count=len(active_appointments), past_count=len(past_appointments),
-                               specializations=specializations, page=page, per_page=per_page,
+                               specializations=specializations, consultation_types=consultation_types, page=page, per_page=per_page,
                                total_appointments=total_appointments, total_pages=total_pages)
     except (requests.RequestException, ValueError):
         app.logger.exception('Unable to load patient appointments')
         flash('Unable to load appointments right now. Please try again.')
         return render_template('patient_appointments.html', appointments=[],
                                selected_filter=filters['period'], filters=filters,
-                               active_count=0, past_count=0, specializations=[])
+                               active_count=0, past_count=0, specializations=[], consultation_types=[])
 # PATIENT DOCTOR SEARCH
 # ============================================================
 
@@ -1834,7 +1838,49 @@ def patient_waitlists():
             items = upstream.json().get('waitlists', [])
     except (requests.RequestException, ValueError):
         flash('Unable to load waitlists right now', 'error'); items = []
-    return render_template('patient_waitlists.html', waitlists=items)
+    from zoneinfo import ZoneInfo
+    filters = {key: request.args.get(key, '').strip() for key in
+               ('doctor', 'status', 'consultation_type', 'from_date', 'to_date')}
+    filters['status'] = filters['status'].upper()
+    if filters['status'] not in ('', 'WAITING', 'OFFERED', 'ACCEPTED', 'EXPIRED', 'LEFT'):
+        filters['status'] = ''
+    try:
+        from_dt = date.fromisoformat(filters['from_date']) if filters['from_date'] else None
+        to_dt = date.fromisoformat(filters['to_date']) if filters['to_date'] else None
+        if from_dt and to_dt and from_dt > to_dt:
+            raise ValueError('Invalid date range')
+    except ValueError:
+        flash('Please enter a valid appointment date range.', 'error')
+        filters['from_date'] = filters['to_date'] = ''
+        from_dt = to_dt = None
+    consultation_types = sorted({x['consultationTypeName'] for x in items if x.get('consultationTypeName')}, key=str.casefold)
+    visible = []
+    for item in items:
+        try:
+            start = datetime.fromisoformat(str(item.get('startTimeUTC')).replace('Z', '+00:00'))
+            if start.tzinfo is None:
+                start = start.replace(tzinfo=timezone.utc)
+            local_date = start.astimezone(ZoneInfo('Asia/Kolkata')).date()
+        except (ValueError, TypeError):
+            local_date = None
+        if filters['doctor'].casefold() not in str(item.get('doctorName') or ('Doctor #' + str(item.get('doctorId', '')))).casefold():
+            continue
+        if filters['status'] and item.get('status') != filters['status']:
+            continue
+        if filters['consultation_type'] and filters['consultation_type'].casefold() != str(item.get('consultationTypeName') or '').casefold():
+            continue
+        if from_dt and (local_date is None or local_date < from_dt):
+            continue
+        if to_dt and (local_date is None or local_date > to_dt):
+            continue
+        visible.append(item)
+    visible.sort(key=lambda item: item.get('status') != 'OFFERED')
+    total = len(visible)
+    total_pages = max(1, (total + 4) // 5)
+    page = max(1, min(request.args.get('page', 1, type=int), total_pages))
+    return render_template('patient_waitlists.html', waitlists=visible[(page-1)*5:page*5],
+                           filters=filters, consultation_types=consultation_types,
+                           page=page, total_pages=total_pages, total=total)
 
 
 MAX_PATIENT_RESCHEDULES = 2

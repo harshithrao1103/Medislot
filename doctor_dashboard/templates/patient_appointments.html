@@ -50,6 +50,13 @@
       </select>
     </div>
     <div class="appointment-filter-field">
+      <label for="patient-consultation-type">Consultation type</label>
+      <select id="patient-consultation-type" name="consultation_type">
+        <option value="">All consultation types</option>
+        {% for name in consultation_types %}<option value="{{ name }}" {% if filters.consultation_type == name %}selected{% endif %}>{{ name }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="appointment-filter-field">
       <label for="patient-per-page">Appointments per page</label>
       <select id="patient-per-page" name="per_page">
         {% for size in [10, 20, 50] %}<option value="{{ size }}" {% if per_page == size %}selected{% endif %}>{{ size }}</option>{% endfor %}
@@ -94,6 +101,9 @@
             </div>
             <div class="appointment-detail-item">
               <span>Time (IST)</span><strong>{{ appointment.get('appointment_time') or '—' }}</strong>
+            </div>
+            <div class="appointment-detail-item">
+              <span>Consultation type</span><strong>{{ appointment.get('consultation_type_name') or 'Unavailable' }}</strong>
             </div>
             {% if appointment.get('fee') is not none %}
               <div class="appointment-detail-item">
@@ -159,14 +169,14 @@
       <span>Showing {{ (page - 1) * per_page + 1 }}–{{ [page * per_page, total_appointments]|min }} of {{ total_appointments }}</span>
       <div class="appointments-pagination-controls">
         {% if page > 1 %}
-          <a href="{{ url_for('patient_appointments', from_date=filters.from_date, to_date=filters.to_date, status=filters.status, period=filters.period, doctor=filters.doctor, specialization=filters.specialization, per_page=per_page, page=page-1) }}">Previous</a>
+          <a href="{{ url_for('patient_appointments', from_date=filters.from_date, to_date=filters.to_date, status=filters.status, period=filters.period, doctor=filters.doctor, specialization=filters.specialization, consultation_type=filters.consultation_type, per_page=per_page, page=page-1) }}">Previous</a>
         {% else %}<span class="disabled">Previous</span>{% endif %}
         {% for number in range(1, total_pages + 1) %}
           {% if number == page %}<span class="current" aria-current="page">{{ number }}</span>
-          {% else %}<a href="{{ url_for('patient_appointments', from_date=filters.from_date, to_date=filters.to_date, status=filters.status, period=filters.period, doctor=filters.doctor, specialization=filters.specialization, per_page=per_page, page=number) }}">{{ number }}</a>{% endif %}
+          {% else %}<a href="{{ url_for('patient_appointments', from_date=filters.from_date, to_date=filters.to_date, status=filters.status, period=filters.period, doctor=filters.doctor, specialization=filters.specialization, consultation_type=filters.consultation_type, per_page=per_page, page=number) }}">{{ number }}</a>{% endif %}
         {% endfor %}
         {% if page < total_pages %}
-          <a href="{{ url_for('patient_appointments', from_date=filters.from_date, to_date=filters.to_date, status=filters.status, period=filters.period, doctor=filters.doctor, specialization=filters.specialization, per_page=per_page, page=page+1) }}">Next</a>
+          <a href="{{ url_for('patient_appointments', from_date=filters.from_date, to_date=filters.to_date, status=filters.status, period=filters.period, doctor=filters.doctor, specialization=filters.specialization, consultation_type=filters.consultation_type, per_page=per_page, page=page+1) }}">Next</a>
         {% else %}<span class="disabled">Next</span>{% endif %}
       </div>
     </nav>

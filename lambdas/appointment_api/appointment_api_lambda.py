@@ -647,7 +647,24 @@ def list_appointments(event, correlation):
             else:
                 cur.execute("""SELECT appointment_id,patient_id,doctor_id,slot_id,start_time_utc,status,fee,created_at,reschedule_count
                                FROM appointments WHERE doctor_id=%s ORDER BY start_time_utc DESC LIMIT 100""", (user_id,))
-            return response(200, {"appointments": cur.fetchall()}, correlation)
+            records = cur.fetchall()
+            if role == "PATIENT":
+                # Resolve the booked slot, not the doctor's default consultation.
+                names = {}
+                for record in records:
+                    record["consultation_type_name"] = None
+                    try:
+                        slot = _slot(record["doctor_id"], record["slot_id"])
+                        type_id = (slot or {}).get("consultationTypeId")
+                        if type_id is not None:
+                            key = (record["doctor_id"], type_id)
+                            if key not in names:
+                                cur.execute("SELECT name FROM consultation_types WHERE doctor_id=%s AND consultation_type_id=%s", key)
+                                names[key] = (cur.fetchone() or {}).get("name")
+                            record["consultation_type_name"] = names[key]
+                    except (ClientError, ApiError):
+                        log.exception("Unable to resolve consultation for appointment %s", record["appointment_id"])
+            return response(200, {"appointments": records}, correlation)
     finally:
         conn.close()
 
