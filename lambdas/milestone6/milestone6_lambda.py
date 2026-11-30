@@ -693,7 +693,61 @@ def saga_task(event,cid):
         return {'compensated':True,'appointmentId':appointment}
     raise RuntimeError('Unknown saga operation')
 
+OPERATIONS_EMAIL = 'medislot587@gmail.com'
+OPERATIONS_ALARM_SUFFIXES = frozenset(['api-5xx', 'api-latency-p99', 'auth-validation-rejections', 'dynamodb-throttles', 'appointment-lambda-errors', 'dynamodb-write-throttles', 'rds-free-storage', 'milestone6-lambda-errors', 'reschedule-failures', 'reschedule-compensation', 'slot-conditional-failures', 'notification-send-unknown', 'appointment-dlq-depth', 'rds-cpu'])
+
+
+def notify_operations_alarm(event):
+    """Handle native CloudWatch state-change events without patient notification side effects."""
+    if event.get('source') != 'aws.cloudwatch' or event.get('detail-type') != 'CloudWatch Alarm State Change':
+        return {'ignored': True}
+    detail = event.get('detail') or {}
+    state = detail.get('state') or {}
+    previous = detail.get('previousState') or {}
+    value = state.get('value')
+    environment = os.environ['ENVIRONMENT']
+    name = detail.get('alarmName', '')
+    if name not in {f'medislot-{environment}-{suffix}' for suffix in OPERATIONS_ALARM_SUFFIXES}:
+        return {'ignored': True}
+    if value not in ('ALARM', 'OK') or (value == 'OK' and previous.get('value') != 'ALARM'):
+        return {'ignored': True}
+    timestamp = state.get('timestamp')
+    if not timestamp:
+        raise ValueError('Alarm transition timestamp missing')
+    alarm_arn = next((r for r in event.get('resources', []) if r.endswith(':alarm:' + name)), None)
+    if not alarm_arn:
+        raise ValueError('Alarm ARN missing')
+    key = 'operations-alarm#' + hashlib.sha256(json.dumps([alarm_arn, value, timestamp]).encode()).hexdigest()
+    reason = state.get('reason', 'Not supplied by CloudWatch')
+    fields = [('Alarm', name), ('Environment', environment), ('State', value),
+              ('Previous state', previous.get('value', 'Unknown')), ('Timestamp', timestamp),
+              ('Region', event.get('region', 'Unknown')), ('Reason / threshold evaluation', reason)]
+    subject = f'[{value}] MediSlot Operations - {name}'
+    message = '\n'.join(f'{k}: {v}' for k, v in fields)
+    markup = '<html><body><h2>' + html.escape(subject) + '</h2><table>' + ''.join(
+        '<tr><th align="left">' + html.escape(k) + '</th><td>' + html.escape(str(v)) + '</td></tr>' for k,v in fields
+    ) + '</table><p>Review the medislot-operations CloudWatch dashboard.</p></body></html>'
+    if not claim_dispatch(key, 'OperationsAlarm' + value, OPERATIONS_EMAIL):
+        return {'duplicate': True}
+    try:
+        ses.send_email(FromEmailAddress=OPERATIONS_EMAIL, Destination={'ToAddresses':[OPERATIONS_EMAIL]},
+                       Content={'Simple':{'Subject':{'Data':subject,'Charset':'UTF-8'},'Body':{
+                           'Text':{'Data':message,'Charset':'UTF-8'},'Html':{'Data':markup,'Charset':'UTF-8'}}}})
+    except Exception as exc:
+        # Do not resend an ambiguous SES request: it may already have been accepted.
+        status = 'FAILED' if isinstance(exc, ClientError) and exc.response.get('ResponseMetadata', {}).get('HTTPStatusCode', 500) < 500 else 'UNKNOWN'
+        dispatches.update_item(Key={'dispatchId':key}, UpdateExpression='SET #s=:s,lastError=:e',
+                               ExpressionAttributeNames={'#s':'status'}, ExpressionAttributeValues={':s':status,':e':str(exc)[:500]})
+        log.exception('Operations alarm email failed: %s', name)
+        return {'sent':False,'status':status}
+    dispatches.update_item(Key={'dispatchId':key}, UpdateExpression='SET #s=:s,sentAt=:t',
+                           ExpressionAttributeNames={'#s':'status'}, ExpressionAttributeValues={':s':'SENT',':t':now().isoformat()})
+    return {'sent':True}
+
+
 def lambda_handler(event, context):
+    if event.get('source') == 'aws.cloudwatch' and event.get('detail-type') == 'CloudWatch Alarm State Change':
+        return notify_operations_alarm(event)
     cid=(event.get('headers') or {}).get('X-Correlation-ID') or event.get('correlationId') or (event.get('detail') or {}).get('correlationId') or (event.get('requestContext') or {}).get('requestId') or getattr(context,'aws_request_id','system')
     op=event.get('operation') or event.get('detail-type')
     internal_operation = op in {'SlotSeatFreed','expire_offers','reminder_dispatch','notify','claim_target','release_original','commit_appointment','compensate'}
