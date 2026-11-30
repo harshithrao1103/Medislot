@@ -440,27 +440,26 @@ def email_for(cur, user_id):
     row=cur.fetchone(); return row.get('email') if row else None
 
 def email_content(kind,detail):
-    slot=detail.get('slotId') or 'your selected slot'
     start=ist(detail.get('startTimeUTC') or detail.get('start_time_utc'))
-    if kind=='WaitlistJoined': return 'MediSlot waitlist joined', f'You have joined the waitlist for slot {slot}. We will notify you if an offer is available.'
-    if kind=='WaitlistLeft': return 'MediSlot waitlist left', f'You have left the waitlist for slot {slot}.'
+    if kind=='WaitlistJoined': return 'MediSlot waitlist joined', f'You have joined the waitlist for your selected appointment. We will notify you if an offer is available.'
+    if kind=='WaitlistLeft': return 'MediSlot waitlist left', f'You have left the waitlist for your selected appointment.'
     if kind=='AppointmentBooked':
-        return 'MediSlot appointment confirmed', f"Your appointment has been confirmed.\nSlot: {slot}\nStart (IST): {start}\nOpen MediSlot to view the full appointment details."
+        return 'MediSlot appointment confirmed', f"Your appointment has been confirmed.\nStart (IST): {start}\nOpen MediSlot to view the full appointment details."
     if kind=='AppointmentRescheduled':
-        return 'MediSlot appointment rescheduled', f"Your appointment has been successfully rescheduled.\nNew slot: {slot}\nStart (IST): {start}\nOpen MediSlot to view the updated appointment."
+        return 'MediSlot appointment rescheduled', f"Your appointment has been successfully rescheduled.\nStart (IST): {start}\nOpen MediSlot to view the updated appointment."
     if kind=='AppointmentCancelledByPatient':
-        return 'MediSlot appointment cancelled', f"An appointment was cancelled by the patient.\nSlot: {slot}\nOpen MediSlot for the appointment and refund details."
+        return 'MediSlot appointment cancelled', f"An appointment was cancelled by the patient.\nOpen MediSlot for the appointment and refund details."
     if kind=='AppointmentCancelledByDoctor':
-        return 'MediSlot appointment cancelled by doctor', f"Your doctor cancelled the appointment.\nSlot: {slot}\nOpen MediSlot for refund details."
+        return 'MediSlot appointment cancelled by doctor', f"Your doctor cancelled the appointment.\nOpen MediSlot for refund details."
     if kind=='WaitlistHoldOfferIssued':
-        return 'MediSlot waitlist offer available', f"A seat is available for your waitlisted slot.\nSlot: {slot}\nOffer expires at: {ist(detail.get('expiresAt'))}.\nSign in to MediSlot and accept the offer before it expires."
+        return 'MediSlot waitlist offer available', f"A seat is available for your waitlisted slot.\nOffer expires at: {ist(detail.get('expiresAt'))}.\nSign in to MediSlot and accept the offer before it expires."
     if kind=='WaitlistHoldOfferExpired':
-        return 'MediSlot waitlist offer expired', f"Your exclusive waitlist offer for slot {slot} has expired. The seat is no longer reserved for you."
+        return 'MediSlot waitlist offer expired', f"Your exclusive waitlist offer for your selected appointment has expired. The seat is no longer reserved for you."
     if kind=='Reminder24H':
-        return 'MediSlot appointment reminder — 24 hours', f"This is a reminder that you have an appointment in approximately 24 hours.\nSlot: {slot}\nStart (IST): {start}\nPlease open MediSlot to review the details."
+        return 'MediSlot appointment reminder — 24 hours', f"This is a reminder that you have an appointment in approximately 24 hours.\nStart (IST): {start}\nPlease open MediSlot to review the details."
     if kind=='Reminder2H':
-        return 'MediSlot appointment reminder — 2 hours', f"This is a reminder that you have an appointment in approximately 2 hours.\nSlot: {slot}\nStart (IST): {start}\nPlease open MediSlot to review the details."
-    return f'MediSlot notification: {kind}', json.dumps(detail,default=str)
+        return 'MediSlot appointment reminder — 2 hours', f"This is a reminder that you have an appointment in approximately 2 hours.\nStart (IST): {start}\nPlease open MediSlot to review the details."
+    return f'MediSlot notification: {kind}', json.dumps(detail,default=str) if detail.get('role')=='DOCTOR' else 'Open MediSlot to view your notification details.'
 
 def ist(value):
     if not value: return 'See MediSlot dashboard'
@@ -475,7 +474,7 @@ def render_email(kind,detail):
     if detail.get('role')=='DOCTOR':
         subject={'AppointmentBooked':'MediSlot new patient appointment','AppointmentRescheduled':'MediSlot patient appointment rescheduled','AppointmentCancelledByPatient':'MediSlot patient appointment cancelled'}.get(kind,subject)
         message={'AppointmentBooked':'A patient has booked an appointment with you.', 'AppointmentRescheduled':'A patient has rescheduled an appointment with you.', 'AppointmentCancelledByPatient':'A patient has cancelled an appointment with you.'}.get(kind,message)
-    fields=[('Appointment ID',detail.get('appointmentId')),('Patient',detail.get('patientName')),('Doctor',detail.get('doctorName')),('Specialization',detail.get('specialization')),('Consultation',detail.get('consultation')),('Start',ist(detail.get('startTimeUTC'))),('End',ist(detail.get('endTimeUTC')) if detail.get('endTimeUTC') else None),('Fee (INR)',detail.get('fee')),('Refund (INR)',detail.get('refund')),('Queue position at joining',detail.get('position')),('Previous slot',detail.get('oldSlotId')),('Previous time',ist(detail.get('oldStartTimeUTC')) if detail.get('oldStartTimeUTC') else None),('Offer expires',ist(detail.get('expiresAt')) if detail.get('expiresAt') else None)]
+    fields=[('Appointment ID',detail.get('appointmentId')),('Patient',detail.get('patientName')),('Doctor',detail.get('doctorName')),('Specialization',detail.get('specialization')),('Consultation',detail.get('consultation')),('Start',ist(detail.get('startTimeUTC'))),('End',ist(detail.get('endTimeUTC')) if detail.get('endTimeUTC') else None),('Fee (INR)',detail.get('fee')),('Refund (INR)',detail.get('refund')),('Queue position at joining',detail.get('position')),('Previous slot',detail.get('oldSlotId') if detail.get('role')=='DOCTOR' else None),('Previous time',ist(detail.get('oldStartTimeUTC')) if detail.get('oldStartTimeUTC') else None),('Offer expires',ist(detail.get('expiresAt')) if detail.get('expiresAt') else None)]
     fields=[(k,str(v)) for k,v in fields if v is not None]
     greeting='Dear '+str(detail.get('recipientName') or 'MediSlot user')+','
     text=greeting+'\n\n'+message+'\n\n'+'\n'.join(k+': '+v for k,v in fields)+'\n\nTeam MediSlot'

@@ -19,7 +19,7 @@
         <p>Status: <strong>{{ item.status }}</strong></p>
         {% if item.status == 'OFFERED' %}
           <p>Offer expires: {{ item.offerExpiresAt }}</p>
-          <p class="waitlist-countdown" data-expires-at="{{ item.offerExpiresAt }}">Time remaining: calculating…</p>
+          <p class="waitlist-countdown" style="color: #b91c1c; font-weight: 600;" data-expires-at="{{ item.offerExpiresAt }}">Time remaining: calculating…</p>
           <form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="action" value="accept"><input type="hidden" name="offer_id" value="{{ item.offerId }}"><button type="submit">Accept offer</button></form>
         {% endif %}
         {% if item.status in ('WAITING','OFFERED') %}

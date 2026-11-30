@@ -95,7 +95,7 @@
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <input type="hidden" name="action" value="accept">
               <input type="hidden" name="offer_id" value="{{ slot.waitlist.offerId }}">
-              <p data-offer-expiry="{{ slot.waitlist.expiresAt }}" aria-live="polite"></p>
+              <p style="color: #b91c1c; font-weight: 600;" data-offer-expiry="{{ slot.waitlist.expiresAt }}" aria-live="polite"></p>
               <button type="submit" class="patient-primary-button">Claim Reserved Seat</button>
             </form>
             {% elif slot.free_seats > 0 %}
