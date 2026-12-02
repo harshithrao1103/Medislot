@@ -617,7 +617,9 @@ Resources:
               - Sid: InvokeSlotMaterialiser
                 Effect: Allow
                 Action: [lambda:InvokeFunction]
-                Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:medislot-${Environment}-slot-materialiser
+                Resource:
+                  - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:medislot-${Environment}-slot-materialiser
+                  - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:medislot-${Environment}-milestone6
               - Sid: ProfilePhotoUpload
                 Effect: Allow
                 Action: [s3:PutObject, s3:GetObject]

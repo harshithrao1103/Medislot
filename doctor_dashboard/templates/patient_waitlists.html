@@ -6,7 +6,7 @@
   <p>To join a waitlist, select a fully booked slot from the doctor profile.</p>
   <form method="get" action="{{ url_for('patient_waitlists') }}" class="appointment-filters" aria-label="Filter my waitlists">
     <div class="appointment-filter-field"><label for="wl-doctor">Doctor name</label><input id="wl-doctor" type="search" name="doctor" value="{{ filters.doctor }}" placeholder="Search doctor"></div>
-    <div class="appointment-filter-field"><label for="wl-status">Status</label><select id="wl-status" name="status"><option value="">All statuses</option>{% for value,label in [('WAITING','Waiting'),('OFFERED','Offer Available'),('ACCEPTED','Accepted'),('EXPIRED','Expired'),('LEFT','Left Waitlist')] %}<option value="{{ value }}" {% if filters.status == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
+    <div class="appointment-filter-field"><label for="wl-status">Status</label><select id="wl-status" name="status"><option value="">All statuses</option>{% for value,label in [('WAITING','Waiting'),('OFFERED','Offer Available'),('ACCEPTED','Accepted'),('EXPIRED','Expired'),('LEFT','Left Waitlist'),('CANCELLED_BY_DOCTOR','Cancelled by doctor')] %}<option value="{{ value }}" {% if filters.status == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
     <div class="appointment-filter-field"><label for="wl-type">Consultation type</label><select id="wl-type" name="consultation_type"><option value="">All consultation types</option>{% for name in consultation_types %}<option value="{{ name }}" {% if filters.consultation_type == name %}selected{% endif %}>{{ name }}</option>{% endfor %}</select></div>
     <div class="appointment-filter-field"><label for="wl-from">From date (IST)</label><input id="wl-from" type="date" name="from_date" value="{{ filters.from_date }}"></div>
     <div class="appointment-filter-field"><label for="wl-to">To date (IST)</label><input id="wl-to" type="date" name="to_date" value="{{ filters.to_date }}"></div>
@@ -22,9 +22,9 @@
         {% if item.startTimeUTC %}<p>Slot time (UTC): {{ item.startTimeUTC }}</p>{% endif %}
         {% if item.endTimeUTC %}<p>Slot end (UTC): {{ item.endTimeUTC }}</p>{% endif %}
         {% if item.consultationTypeName %}<p>Consultation: {{ item.consultationTypeName }}</p>{% endif %}
-        {% if item.position %}<p>Waitlist position: {{ item.position }}</p>{% endif %}
+        {% if item.position and item.status in ('WAITING','OFFERED') %}<p>Waitlist position: {{ item.position }}</p>{% endif %}
         <p>Joined: {{ item.joinedAt }}</p>
-        <p>Status: <strong>{{ item.status }}</strong></p>
+        <p>Status: <strong>{{ 'Cancelled by doctor — blackout date' if item.status == 'CANCELLED_BY_DOCTOR' else item.status }}</strong></p>
         {% if item.status == 'OFFERED' %}
           <p>Offer expires: {{ item.offerExpiresAt }}</p>
           <p class="waitlist-countdown" style="color: #b91c1c; font-weight: 600;" data-expires-at="{{ item.offerExpiresAt }}">Time remaining: calculating…</p>

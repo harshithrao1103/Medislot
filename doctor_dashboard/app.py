@@ -1842,7 +1842,7 @@ def patient_waitlists():
     filters = {key: request.args.get(key, '').strip() for key in
                ('doctor', 'status', 'consultation_type', 'from_date', 'to_date')}
     filters['status'] = filters['status'].upper()
-    if filters['status'] not in ('', 'WAITING', 'OFFERED', 'ACCEPTED', 'EXPIRED', 'LEFT'):
+    if filters['status'] not in ('', 'WAITING', 'OFFERED', 'ACCEPTED', 'EXPIRED', 'LEFT', 'CANCELLED_BY_DOCTOR'):
         filters['status'] = ''
     try:
         from_dt = date.fromisoformat(filters['from_date']) if filters['from_date'] else None

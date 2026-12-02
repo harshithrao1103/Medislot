@@ -1080,7 +1080,7 @@ Resources:
       EventBusName: !Sub medislot-${Environment}-appointments
       EventPattern:
         source: [medislot.appointments, medislot.milestone6]
-        detail-type: [AppointmentBooked, AppointmentRescheduled, AppointmentCancelled, WaitlistHoldOfferIssued, WaitlistHoldOfferExpired, WaitlistJoined, WaitlistLeft]
+        detail-type: [AppointmentBooked, AppointmentRescheduled, AppointmentCancelled, WaitlistHoldOfferIssued, WaitlistHoldOfferExpired, WaitlistJoined, WaitlistLeft, WaitlistCancelledByBlackout]
       Targets:
         - Id: Milestone6NotificationDispatcher
           Arn: !GetAtt Milestone6Lambda.Arn
@@ -1213,6 +1213,7 @@ Resources:
           PHOTO_BUCKET:
             Fn::ImportValue: !Sub medislot-${Environment}-ProfilePhotosBucketName
           SLOTS_TABLE: !Sub 'medislot-${Environment}-slots'
+          WAITLIST_CLEANUP_FUNCTION: !Sub medislot-${Environment}-milestone6
           SLOT_MATERIALISER_FUNCTION: !Sub medislot-${Environment}-slot-materialiser
           DB_HOST:
             Fn::ImportValue: !Sub medislot-${Environment}-DBEndpoint

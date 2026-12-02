@@ -555,6 +555,8 @@ def slots(doctor_id, event, correlation):
 
             if not cur.fetchone():
                 raise BadRequest(404, "Doctor not found")
+            cur.execute("SELECT blackout_date FROM doctor_blackouts WHERE doctor_id=%s AND blackout_date BETWEEN %s AND %s", (doctor_id,start_date,end_date))
+            blackout_dates={str(row["blackout_date"]) for row in cur.fetchall()}
 
     finally:
         # Always close the database connection.
@@ -617,7 +619,7 @@ def slots(doctor_id, event, correlation):
         local_date = start_time.astimezone(india_timezone).date()
 
         # Keep only slots within the requested date range.
-        if not start_date <= local_date <= end_date:
+        if str(local_date) in blackout_dates or not start_date <= local_date <= end_date:
             continue
 
         # Calculate available capacity.

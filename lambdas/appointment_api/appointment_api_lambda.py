@@ -543,7 +543,7 @@ def book(event, correlation):
             cur.execute("SELECT user_id FROM patients WHERE user_id=%s", (patient_id,))
             if not cur.fetchone():
                 raise ApiError(404, "Patient profile not found")
-            cur.execute("SELECT user_id FROM doctors WHERE user_id=%s", (doctor_id,))
+            cur.execute("SELECT user_id FROM doctors WHERE user_id=%s LOCK IN SHARE MODE", (doctor_id,))
             if not cur.fetchone():
                 raise ApiError(404, "Doctor not found")
                         # Lock this patient's row so simultaneous requests cannot bypass the booking limit.
@@ -571,6 +571,8 @@ def book(event, correlation):
             if not consult:
                 raise ApiError(409, "Slot consultation type is no longer available")
             fee = Decimal(str(consult["fee"]))
+            cur.execute("SELECT 1 FROM doctor_blackouts WHERE doctor_id=%s AND blackout_date=%s LIMIT 1 LOCK IN SHARE MODE",(doctor_id,start.replace(tzinfo=timezone.utc).astimezone(ZoneInfo("Asia/Kolkata")).date()))
+            if cur.fetchone(): raise ApiError(409,"Doctor is unavailable on this blackout date")
 
                 # Reserve the DynamoDB seat before inserting the appointment in RDS.
         _reserve_seat(doctor_id, slot)

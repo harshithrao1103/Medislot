@@ -1064,6 +1064,14 @@ def trigger_slot_reconciliation(day):
 # All records are stored in the RDS MySQL doctor_blackouts table.
 # ============================================================
 
+def trigger_blackout_cleanup(uid, day, synchronous=False):
+    result=boto3.client('lambda').invoke(FunctionName=os.environ['WAITLIST_CLEANUP_FUNCTION'],
+        InvocationType='RequestResponse' if synchronous else 'Event',
+        Payload=json.dumps({'operation':'cleanup_blackout','doctorId':uid,'date':day.isoformat()}).encode())
+    if synchronous and (result.get('FunctionError') or not json.loads(result['Payload'].read()).get('cleaned')):
+        raise ApiError(409,'Waitlist cleanup is still pending; please retry removing the blackout')
+
+
 def blackouts(event, uid, method, item_id, correlation):
 
     # ========================================================
@@ -1130,6 +1138,7 @@ def blackouts(event, uid, method, item_id, correlation):
 
                 # 3.2 Extract and validate the blackout date.
                 day = parse_date(data.get('blackout_date'))
+                cur.execute('SELECT user_id FROM doctors WHERE user_id=%s FOR UPDATE',(uid,))
 
                 # 3.3 Extract the optional blackout reason.
                 reason = data.get('reason')
@@ -1195,6 +1204,7 @@ def blackouts(event, uid, method, item_id, correlation):
                 # 6.3 Trigger immediate asynchronous slot reconciliation.
                 # The Schedule API also checks the blackout table directly,
                 # so the date disappears from the dashboard immediately.
+                trigger_blackout_cleanup(uid, day)
                 trigger_slot_reconciliation(day)
 
                 # 6.4 Return the newly generated blackout ID.
@@ -1209,6 +1219,11 @@ def blackouts(event, uid, method, item_id, correlation):
             # =================================================
 
             if method == 'DELETE':
+                cur.execute('SELECT blackout_date FROM doctor_blackouts WHERE doctor_id=%s AND blackout_id=%s',(uid,item_id))
+                existing=cur.fetchone()
+                if not existing: raise ApiError(404,'Blackout not found')
+                trigger_blackout_cleanup(uid, existing['blackout_date'], synchronous=True)
+                cur.execute('SELECT user_id FROM doctors WHERE user_id=%s FOR UPDATE',(uid,))
 
                 # 7.1 Delete only the blackout record belonging
                 # to the authenticated doctor.
