@@ -1029,6 +1029,16 @@ jobs:
           set -euo pipefail
           WAITLIST_TABLE="medislot-${DEPLOY_ENV}-waitlist-m6"
           NOTIFICATION_TABLE="medislot-${DEPLOY_ENV}-notification-dispatch"
+          SAGA_TABLE="medislot-${DEPLOY_ENV}-reschedule-saga"
+          aws dynamodb describe-table --table-name "$SAGA_TABLE" --region "$AWS_REGION" --output json | jq -e '
+            .Table.TableStatus == "ACTIVE" and
+            ([.Table.KeySchema[] | select(.AttributeName == "PK" and .KeyType == "HASH")] | length) == 1 and
+            ([.Table.KeySchema[] | select(.AttributeName == "SK" and .KeyType == "RANGE")] | length) == 1
+          ' > /dev/null
+          aws dynamodb describe-time-to-live --table-name "$SAGA_TABLE" --region "$AWS_REGION" --output json | jq -e '
+            .TimeToLiveDescription.AttributeName == "ttlExpiresAt" and
+            (.TimeToLiveDescription.TimeToLiveStatus == "ENABLED" or .TimeToLiveDescription.TimeToLiveStatus == "ENABLING")
+          ' > /dev/null
           WAITLIST_INFO=$(aws dynamodb describe-table --table-name "$WAITLIST_TABLE" --region "$AWS_REGION" --output json)
           echo "$WAITLIST_INFO" | jq -e '
             .Table.TableStatus == "ACTIVE" and

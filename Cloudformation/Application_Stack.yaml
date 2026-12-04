@@ -791,6 +791,7 @@ Resources:
       Environment:
         Variables:
           WAITLIST_TABLE: !Sub medislot-${Environment}-waitlist-m6
+          RESCHEDULE_SAGA_TABLE: !Sub medislot-${Environment}-reschedule-saga
           SLOTS_TABLE: !Sub medislot-${Environment}-slots
           IDEMPOTENCY_TABLE: !Sub medislot-${Environment}-idempotency
           NOTIFICATION_TABLE: !Sub medislot-${Environment}-notification-dispatch

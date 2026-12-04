@@ -89,3 +89,23 @@ def test_patient_dashboard_has_waitlist_and_reschedule_flows():
     assert "@app.route('/patient/reschedule-status'" in app
     assert (ROOT / 'doctor_dashboard' / 'templates' / 'patient_waitlists.html').exists()
     assert (ROOT / 'doctor_dashboard' / 'templates' / 'patient_reschedule.html').exists()
+
+
+def test_reschedule_saga_storage_is_separate():
+    resources = template('Data_Stack.yaml')['Resources']
+    saga = resources['RescheduleSagaTable']['Properties']
+    assert saga['TableName'] == 'medislot-${Environment}-reschedule-saga'
+    assert saga['KeySchema'] == [
+        {'AttributeName': 'PK', 'KeyType': 'HASH'},
+        {'AttributeName': 'SK', 'KeyType': 'RANGE'},
+    ]
+    assert saga['TimeToLiveSpecification'] == {'AttributeName': 'ttlExpiresAt', 'Enabled': True}
+    assert 'GlobalSecondaryIndexes' not in saga
+    env = template('Application_Stack.yaml')['Resources']['Milestone6Lambda']['Properties']['Environment']['Variables']
+    assert env['RESCHEDULE_SAGA_TABLE'] == saga['TableName']
+    code = (ROOT / 'lambdas/milestone6/milestone6_lambda.py').read_text()
+    assert 'reschedule_saga.get_item(Key=saga_marker' in code
+    assert "'TableName':reschedule_saga.name" in code
+    assert 'waitlist.get_item(Key=saga_marker' not in code
+    assert "'TableName':waitlist.name,'Item':{'PK':{'S':f'SAGA#" not in code
+    assert 'RescheduleSagaMarkers' in (ROOT / 'Cloudformation/Security_IAM_Stack.yaml').read_text()

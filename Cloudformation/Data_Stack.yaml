@@ -384,6 +384,37 @@ Resources:
         Enabled: true
 
 
+  RescheduleSagaTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_119
+            comment: DynamoDB server-side encryption at rest is enabled using the AWS-owned key; the project intentionally does not provision customer-managed KMS keys for DynamoDB tables.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub 'medislot-${Environment}-reschedule-saga'
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttlExpiresAt
+        Enabled: true
+
+
   # ==========================================================
   # 7. DYNAMODB - NOTIFICATION DISPATCH: TRACK NOTIFICATION WORK ITEMS
   # ==========================================================
@@ -853,3 +884,9 @@ Outputs:
 
     Export:
       Name: !Sub 'medislot-${Environment}-RefreshTokensTableName'
+
+  RescheduleSagaTableName:
+    Description: DynamoDB reschedule saga marker table
+    Value: !Ref RescheduleSagaTable
+    Export:
+      Name: !Sub medislot-${Environment}-RescheduleSagaTableName

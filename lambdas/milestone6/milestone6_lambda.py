@@ -21,6 +21,7 @@ from milestone6_rules import fifo_waiting_entries, offer_is_expired, dispatch_id
 log = logging.getLogger(__name__); log.setLevel(logging.INFO)
 ddb = boto3.resource('dynamodb')
 waitlist = ddb.Table(os.environ['WAITLIST_TABLE'])
+reschedule_saga = ddb.Table(os.environ['RESCHEDULE_SAGA_TABLE'])
 slots = ddb.Table(os.environ['SLOTS_TABLE'])
 ddb_client = boto3.client('dynamodb')
 idempotency = ddb.Table(os.environ.get('IDEMPOTENCY_TABLE','medislot-dev-idempotency'))
@@ -95,20 +96,106 @@ def require_open(slot, conn=None):
     if is_blackout(slot, conn):
         raise ApiError(409, 'Doctor is unavailable on this blackout date')
 
-
 def cancel_blackout_entry(e):
     """Atomically revoke an active registration, its hold and its durable notice."""
-    patient = str(e['patientId']); stamp = now().isoformat()
-    tx = [{'Update': {'TableName': waitlist.name, 'Key': {k:serialize(e[k]) for k in ('PK','SK')},
-        'UpdateExpression':'SET #s=:cancel, offerStatus=:revoked, updatedAt=:now, cancelledAt=:now, cancellationReason=:reason, notificationPending=:false',
-        'ConditionExpression':'#s=:expected AND attribute_not_exists(claimInProgress)',
-        'ExpressionAttributeNames':{'#s':'status'}, 'ExpressionAttributeValues':{':cancel':serialize('CANCELLED_BY_DOCTOR'),':revoked':serialize('CANCELLED'),':now':serialize(stamp),':reason':serialize('DOCTOR_BLACKOUT'),':false':serialize(False),':expected':serialize(e['status'])}}},
-        {'Update':{'TableName':waitlist.name,'Key':{'PK':serialize(f'PATIENT#{patient}'),'SK':serialize('META')},'UpdateExpression':'SET activeWaitlistCount=activeWaitlistCount-:one','ConditionExpression':'activeWaitlistCount>=:one','ExpressionAttributeValues':{':one':serialize(1)}}},
-        {'Delete':{'TableName':waitlist.name,'Key':{'PK':serialize(f'PATIENT#{patient}'),'SK':serialize(f"SLOT#{e['slotId']}")},'ConditionExpression':'entryId=:entry','ExpressionAttributeValues':{':entry':serialize(e['entryId'])}}},
-        waitlist_notice(e,'WaitlistCancelledByBlackout')]
-    if e['status']=='OFFERED':
-        if e.get('multiOffer'): tx.append(multi_slot_update(e,'release'))
-        else: tx.append({'Update':{'TableName':slots.name,'Key':{'doctorId':serialize(e['doctorId']),'slotKey':serialize(e['slotKey'])},'UpdateExpression':'REMOVE holdOfferId,holdPatientId,holdExpiresAt','ConditionExpression':'holdOfferId=:o AND attribute_not_exists(holdClaiming)','ExpressionAttributeValues':{':o':serialize(e['offerId'])}}})
+
+    # Extract patient ID and current timestamp
+    patient = str(e['patientId'])
+    stamp = now().isoformat()
+
+    tx = [
+        # 1. Cancel the waitlist entry and record the blackout reason
+        {
+            'Update': {
+                'TableName': waitlist.name,
+                'Key': {k: serialize(e[k]) for k in ('PK', 'SK')},
+
+                'UpdateExpression': 'SET #s=:cancel, offerStatus=:revoked, updatedAt=:now, cancelledAt=:now, cancellationReason=:reason, notificationPending=:false',
+
+                # Ensure status is unchanged and no seat claim is in progress
+                'ConditionExpression': '#s=:expected AND attribute_not_exists(claimInProgress)',
+
+                'ExpressionAttributeNames': {'#s': 'status'},
+                'ExpressionAttributeValues': {
+                    ':cancel': serialize('CANCELLED_BY_DOCTOR'),
+                    ':revoked': serialize('CANCELLED'),
+                    ':now': serialize(stamp),
+                    ':reason': serialize('DOCTOR_BLACKOUT'),
+                    ':false': serialize(False),
+                    ':expected': serialize(e['status'])
+                }
+            }
+        },
+
+        # 2. Decrease the patient's active waitlist count by 1
+        {
+            'Update': {
+                'TableName': waitlist.name,
+                'Key': {
+                    'PK': serialize(f'PATIENT#{patient}'),
+                    'SK': serialize('META')
+                },
+                'UpdateExpression': 'SET activeWaitlistCount=activeWaitlistCount-:one',
+
+                # Prevent the count from becoming negative
+                'ConditionExpression': 'activeWaitlistCount>=:one',
+                'ExpressionAttributeValues': {
+                    ':one': serialize(1)
+                }
+            }
+        },
+
+        # 3. Delete the active patient-slot mapping
+        {
+            'Delete': {
+                'TableName': waitlist.name,
+                'Key': {
+                    'PK': serialize(f'PATIENT#{patient}'),
+                    'SK': serialize(f"SLOT#{e['slotId']}")
+                },
+
+                # Ensure the mapping belongs to this waitlist entry
+                'ConditionExpression': 'entryId=:entry',
+                'ExpressionAttributeValues': {
+                    ':entry': serialize(e['entryId'])
+                }
+            }
+        },
+
+        # 4. Create a notification event for the cancellation email
+        waitlist_notice(e, 'WaitlistCancelledByBlackout')
+    ]
+
+    # 5. Revoke the reserved seat if the patient has an active offer
+    if e['status'] == 'OFFERED':
+
+        # Release a multi-seat reservation
+        if e.get('multiOffer'):
+            tx.append(multi_slot_update(e, 'release'))
+
+        # Release a single-seat reservation
+        else:
+            tx.append({
+                'Update': {
+                    'TableName': slots.name,
+                    'Key': {
+                        'doctorId': serialize(e['doctorId']),
+                        'slotKey': serialize(e['slotKey'])
+                    },
+
+                    # Remove reservation hold details
+                    'UpdateExpression': 'REMOVE holdOfferId,holdPatientId,holdExpiresAt',
+
+                    # Ensure the correct offer is released and no claim is in progress
+                    'ConditionExpression': 'holdOfferId=:o AND attribute_not_exists(holdClaiming)',
+
+                    'ExpressionAttributeValues': {
+                        ':o': serialize(e['offerId'])
+                    }
+                }
+            })
+
+    # Execute all operations atomically: either all succeed or all fail
     ddb_client.transact_write_items(TransactItems=tx)
 
 
@@ -608,12 +695,31 @@ def expire_offers(event,cid):
     return {'expired':expired}
 
 # Create a unique dispatch record to prevent duplicate email attempts.
-def claim_dispatch(dispatch_id,event_type,recipient):
+def claim_dispatch(dispatch_id, event_type, recipient):
     try:
-        dispatches.put_item(Item={'dispatchId':dispatch_id,'status':'PROCESSING','eventType':event_type,'recipientId':str(recipient),'createdAt':now().isoformat()},ConditionExpression='attribute_not_exists(dispatchId)')
+
+        # Create a notification dispatch record
+        dispatches.put_item(
+            Item={
+                'dispatchId': dispatch_id,
+                'status': 'PROCESSING',
+                'eventType': event_type,
+                'recipientId': str(recipient),
+                'createdAt': now().isoformat()
+            },
+
+            # Insert only if the dispatch ID does not exist
+            ConditionExpression='attribute_not_exists(dispatchId)'
+        )
+
         return True
+
     except ClientError as e:
-        if e.response['Error']['Code']=='ConditionalCheckFailedException': return False
+
+        # Return False if the record already exists
+        if e.response['Error']['Code'] == 'ConditionalCheckFailedException':
+            return False
+
         raise
 
 # Look up a user's email address in RDS.
@@ -845,13 +951,13 @@ def saga_task(event,cid):
             raise RuntimeError(f'Saga slot lookup failed: {exc.message}') from exc
     # Check whether this saga step has already completed.
     def marker_exists(step):
-        return bool(waitlist.get_item(Key=saga_marker(saga,step),ConsistentRead=True).get('Item'))
+        return bool(reschedule_saga.get_item(Key=saga_marker(saga,step),ConsistentRead=True).get('Item'))
     # Update a slot and record its saga marker in one transaction.
     def atomic_slot_step(step, key, update, condition, names, values, guard=None):
         if marker_exists(step): return
         try:
             ddb_client.transact_write_items(TransactItems=[
-              {'Put':{'TableName':waitlist.name,'Item':{'PK':{'S':f'SAGA#{saga}'},'SK':{'S':f'STEP#{step}'},'entityType':{'S':'SAGA_MARKER'},'ttlExpiresAt':{'N':str(ttl(86400*7))}},'ConditionExpression':'attribute_not_exists(PK)'}},
+              {'Put':{'TableName':reschedule_saga.name,'Item':{'PK':{'S':f'SAGA#{saga}'},'SK':{'S':f'STEP#{step}'},'entityType':{'S':'SAGA_MARKER'},'ttlExpiresAt':{'N':str(ttl(86400*7))}},'ConditionExpression':'attribute_not_exists(PK)'}},
               {'Update':{'TableName':slots.name,'Key':{'doctorId':{'S':str(key['doctorId'])},'slotKey':{'S':str(key['slotKey'])}},'UpdateExpression':update,'ConditionExpression':condition,'ExpressionAttributeNames':names,'ExpressionAttributeValues':values}}
             ] + ([guard] if guard else []))
         except ClientError as exc:
