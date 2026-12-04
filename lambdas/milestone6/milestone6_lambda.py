@@ -145,23 +145,6 @@ def cancel_blackout_entry(e):
             }
         },
 
-        # 3. Delete the active patient-slot mapping
-        {
-            'Delete': {
-                'TableName': waitlist.name,
-                'Key': {
-                    'PK': serialize(f'PATIENT#{patient}'),
-                    'SK': serialize(f"SLOT#{e['slotId']}")
-                },
-
-                # Ensure the mapping belongs to this waitlist entry
-                'ConditionExpression': 'entryId=:entry',
-                'ExpressionAttributeValues': {
-                    ':entry': serialize(e['entryId'])
-                }
-            }
-        },
-
         # 4. Create a notification event for the cancellation email
         waitlist_notice(e, 'WaitlistCancelledByBlackout')
     ]
@@ -375,7 +358,7 @@ def _join_waitlist(event, cid):
           {'ConditionCheck': {'TableName': slots.name, 'Key': {'doctorId': {'S': str(slot['doctorId'])}, 'slotKey': {'S': slot['slotKey']}}, 'ConditionExpression': '#st = :available AND bookedCount = :booked AND #cap = :capacity AND #v=:version', 'ExpressionAttributeNames': {'#st':'status','#cap':'capacity','#v':'version'}, 'ExpressionAttributeValues': {':version':{'N':str(slot['version'])}, ':available': {'S':'AVAILABLE'}, ':booked':{'N':str(slot.get('bookedCount',0))}, ':capacity':{'N':str(slot['capacity'])}}}},
           {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':f'PATIENT#{patient}'},'SK':{'S':'META'}},'UpdateExpression':'SET activeWaitlistCount=if_not_exists(activeWaitlistCount,:zero)+:one','ConditionExpression':'attribute_not_exists(activeWaitlistCount) OR activeWaitlistCount < :max','ExpressionAttributeValues':{':zero':{'N':'0'},':one':{'N':'1'},':max':{'N':str(limit)}}}},
           {'Put':{'TableName':waitlist.name,'Item':{k:serialize(v) for k,v in item.items()},'ConditionExpression':'attribute_not_exists(PK) AND attribute_not_exists(SK)'}},
-          {'Put':{'TableName':waitlist.name,'Item':{'PK':{'S':f'PATIENT#{patient}'},'SK':{'S':f'SLOT#{slot_id}'},'entityType':{'S':'WAITLIST_DEDUP'},'entryId':{'S':entry}},'ConditionExpression':'attribute_not_exists(PK) AND attribute_not_exists(SK)'}}])
+        ])
     except ClientError as e:
         if e.response['Error']['Code']=='TransactionCanceledException':
             # Recheck business rules after a concurrent transaction conflict.
@@ -414,10 +397,10 @@ def leave_waitlist(event,cid):
         return response(200,{'status':'LEFT','replayed':True},cid)
     if len(matches)!=1: raise ApiError(404,'Active waitlist entry not found')
     item=matches[0]; offered=item.get('status')=='OFFERED'
-    # Prepare the status change, counter decrement and dedup removal.
+    # Prepare the status change and counter decrement.
     tx=[{'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':item['PK']},'SK':{'S':item['SK']}},'UpdateExpression':'SET #s=:left,updatedAt=:now,offerStatus=:cancel','ConditionExpression':'#s=:expected AND attribute_not_exists(claimInProgress)','ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':{':left':{'S':'LEFT'},':now':{'S':now().isoformat()},':cancel':{'S':'CANCELLED'},':expected':{'S':item['status']}}}},
          {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':f'PATIENT#{patient}'},'SK':{'S':'META'}},'UpdateExpression':'SET activeWaitlistCount=activeWaitlistCount - :one','ConditionExpression':'activeWaitlistCount >= :one','ExpressionAttributeValues':{':one':{'N':'1'}}}},
-         {'Delete':{'TableName':waitlist.name,'Key':{'PK':{'S':f"PATIENT#{patient}"},'SK':{'S':f"SLOT#{slot_id}"}}}}]
+         ]
     tx.append(waitlist_notice(item, "WaitlistLeft"))
     # Release the reserved seat if the patient already has an offer.
     if offered:
@@ -547,7 +530,7 @@ def _finalize_accepted_entry(entry,patient,offer_id):
     ddb_client.transact_write_items(TransactItems=[
       {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':entry['PK']},'SK':{'S':entry['SK']}},'UpdateExpression':'SET #s=:accepted,offerStatus=:accepted,acceptedAt=if_not_exists(acceptedAt,:now),updatedAt=:now','ConditionExpression':'#s=:offered AND offerId=:offer'+(' AND claimInProgress=:offer' if entry.get('multiOffer') else ''),'ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':{':accepted':{'S':'ACCEPTED'},':offered':{'S':'OFFERED'},':offer':{'S':offer_id},':now':{'S':now().isoformat()}}}},
       {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':f"PATIENT#{patient}"},'SK':{'S':'META'}},'UpdateExpression':'SET activeWaitlistCount=activeWaitlistCount-:one','ConditionExpression':'activeWaitlistCount >= :one','ExpressionAttributeValues':{':one':{'N':'1'}}}},
-      {'Delete':{'TableName':waitlist.name,'Key':{'PK':{'S':f"PATIENT#{patient}"},'SK':{'S':f"SLOT#{entry['slotId']}"}}}}]+([] if entry.get("multiOffer") else [tx_hold]))
+       ]+([] if entry.get("multiOffer") else [tx_hold]))
 
 # Claim a reserved seat, persist the appointment and recover failed attempts.
 def accept_offer(event,cid):
@@ -570,10 +553,15 @@ def _accept_offer(event,cid):
             cur.execute("SELECT appointment_id FROM appointments WHERE idempotency_key=%s AND patient_id=%s",(f'WAITLIST#{offer_id}',int(patient)))
             existing=cur.fetchone()
         if existing:
-            if e.get('status')=='OFFERED':
-                guard=waitlist.get_item(Key={'PK':f'PATIENT#{patient}','SK':f"SLOT#{e['slotId']}"},ConsistentRead=True).get('Item')
-                if guard: _finalize_accepted_entry(e,patient,offer_id)
-            if e.get('status') not in ('OFFERED','ACCEPTED'):
+            current=waitlist.get_item(Key={'PK':e['PK'],'SK':e['SK']},ConsistentRead=True).get('Item', {})
+            if str(current.get('patientId'))!=patient or current.get('offerId')!=offer_id:
+                raise ApiError(409,'This offer is no longer active')
+            if current.get('status')=='OFFERED':
+                try: _finalize_accepted_entry(current,patient,offer_id)
+                except ClientError:
+                    latest=waitlist.get_item(Key={'PK':e['PK'],'SK':e['SK']},ConsistentRead=True).get('Item', {})
+                    if latest.get('status')!='ACCEPTED' or latest.get('offerId')!=offer_id or str(latest.get('patientId'))!=patient: raise
+            elif current.get('status')!='ACCEPTED':
                 raise ApiError(409,'This offer is no longer active')
             return response(200,{'appointmentId':existing['appointment_id'],'status':'CONFIRMED','replayed':True},cid)
     finally: conn.close()
@@ -679,7 +667,7 @@ def expire_offers(event,cid):
                   multi_slot_update(e,"release") if e.get("multiOffer") else {'Update':{'TableName':slots.name,'Key':{'doctorId':{'S':e['doctorId']},'slotKey':{'S':e['slotKey']}},'UpdateExpression':'REMOVE holdOfferId,holdPatientId,holdExpiresAt','ConditionExpression':'holdOfferId=:o AND holdPatientId=:p AND attribute_not_exists(holdClaiming)','ExpressionAttributeValues':{':o':{'S':e['offerId']},':p':{'S':patient}}}},
                   {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':e['PK']},'SK':{'S':e['SK']}},'UpdateExpression':'SET #s=:expired,offerStatus=:expired,updatedAt=:now,notificationPending=:true,promotionPending=:true,notificationEventId=:eventId','ConditionExpression':'#s=:offered AND offerId=:o AND attribute_not_exists(claimInProgress)','ExpressionAttributeNames':{'#s':'status'},'ExpressionAttributeValues':{':expired':{'S':'EXPIRED'},':offered':{'S':'OFFERED'},':o':{'S':e['offerId']},':now':{'S':now_iso},':true':{'BOOL':True},':eventId':{'S':event_id}}}},
                   {'Update':{'TableName':waitlist.name,'Key':{'PK':{'S':f'PATIENT#{patient}'},'SK':{'S':'META'}},'UpdateExpression':'SET activeWaitlistCount=activeWaitlistCount-:one','ConditionExpression':'activeWaitlistCount >= :one','ExpressionAttributeValues':{':one':{'N':'1'}}}},
-                  {'Delete':{'TableName':waitlist.name,'Key':{'PK':{'S':f"PATIENT#{patient}"},'SK':{'S':f"SLOT#{e['slotId']}"}}}}
+
                 ])
                 # Notify the patient and attempt to promote the next waiting entry.
                 publish('WaitlistHoldOfferExpired',{'offerId':e['offerId'],'patientId':patient,'slotId':e['slotId'],'eventId':event_id},cid)

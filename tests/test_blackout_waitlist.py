@@ -17,7 +17,7 @@ def test_ist_blackout_date():
     n=load('blackout_day',dt=dt,ZoneInfo=ZoneInfo)
     assert n['blackout_day']({'startTimeUTC':'2026-12-09T19:00:00Z'})==dt.date(2026,12,10)
 
-@pytest.mark.parametrize('status,multi,expected', [('WAITING',False,4),('OFFERED',True,5),('OFFERED',False,5)])
+@pytest.mark.parametrize('status,multi,expected', [('WAITING',False,3),('OFFERED',True,4),('OFFERED',False,4)])
 def test_atomic_cancellation(status,multi,expected):
     client=Mock(); notice=Mock(return_value={'Put':{}}); release=Mock(return_value={'Update':{}})
     n=load('cancel_blackout_entry',now=lambda:dt.datetime.now(dt.timezone.utc),serialize=lambda v:v,waitlist=Mock(name='waitlist'),slots=Mock(name='slots'),ddb_client=client,waitlist_notice=notice,multi_slot_update=release)
@@ -28,7 +28,7 @@ def test_atomic_cancellation(status,multi,expected):
     assert tx[0]['Update']['ExpressionAttributeValues'][':cancel']=='CANCELLED_BY_DOCTOR'
     assert 'claimInProgress' in tx[0]['Update']['ConditionExpression']
     assert 'activeWaitlistCount' in tx[1]['Update']['UpdateExpression']
-    assert tx[2]['Delete']['ConditionExpression']=='entryId=:entry'
+    assert not any('Delete' in operation for operation in tx)
     notice.assert_called_once_with(e,'WaitlistCancelledByBlackout')
     if multi: release.assert_called_once_with(e,'release')
 
