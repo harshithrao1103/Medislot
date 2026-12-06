@@ -511,6 +511,7 @@ Resources:
                 aws:SourceArn:
                   - !GetAtt ProfilePhotosBucket.Arn
                   - !GetAtt SAMArtifactsBucket.Arn
+                  - !Sub 'arn:${AWS::Partition}:s3:::medislot-${Environment}-db-backups-${AWS::AccountId}-${AWS::Region}'
               StringEquals:
                 aws:SourceAccount: !Ref AWS::AccountId
           - Sid: DenyInsecureTransport
@@ -692,11 +693,16 @@ Resources:
 
   DatabaseBackupBucket:
     Type: AWS::S3::Bucket
+    DependsOn: ServerAccessLogsBucketPolicy
 
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
 
     Properties:
+
+      LoggingConfiguration:
+        DestinationBucketName: !Ref ServerAccessLogsBucket
+        LogFilePrefix: db-backups/
 
       BucketName: !Sub
         'medislot-${Environment}-db-backups-${AWS::AccountId}-${AWS::Region}'
