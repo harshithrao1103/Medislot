@@ -690,6 +690,46 @@ Resources:
                 'aws:SecureTransport': 'false'
 
 
+  DatabaseBackupBucket:
+    Type: AWS::S3::Bucket
+
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+
+    Properties:
+
+      BucketName: !Sub
+        'medislot-${Environment}-db-backups-${AWS::AccountId}-${AWS::Region}'
+
+      VersioningConfiguration:
+        Status: Enabled
+
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+      Tags:
+        - Key: Project
+          Value: MediSlot
+
+        - Key: Environment
+          Value: !Ref Environment
+
+        - Key: Purpose
+          Value: DatabaseBackup
+
+
   # ==========================================================
   # 12. SSM PARAMETER STORE - CONFIGURE JWT ACCESS-TOKEN LIFETIME
   # ==========================================================
@@ -890,3 +930,12 @@ Outputs:
     Value: !Ref RescheduleSagaTable
     Export:
       Name: !Sub medislot-${Environment}-RescheduleSagaTableName
+
+
+  DatabaseBackupBucketName:
+    Description: S3 bucket for RDS database backups
+
+    Value: !Ref DatabaseBackupBucket
+
+    Export:
+      Name: !Sub 'medislot-${Environment}-DatabaseBackupBucketName'
