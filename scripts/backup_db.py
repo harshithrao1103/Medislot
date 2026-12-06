@@ -365,7 +365,8 @@ def get_data_fingerprints(config_path, tables, database=DB_NAME):
             "--set-gtid-purged=OFF", "--no-create-info", "--skip-triggers",
             "--skip-comments", "--compact", "--skip-extended-insert",
             "--order-by-primary", "--hex-blob", "--skip-add-locks",
-            "--skip-disable-keys", "--default-character-set=utf8mb4",
+            "--skip-disable-keys",
+            "--default-character-set=utf8mb4",
             database, table
         ]
         digest = hashlib.sha256()
