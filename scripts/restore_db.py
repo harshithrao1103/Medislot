@@ -310,13 +310,18 @@ def drop_restore_user(config_path, username):
 
 
 def create_restore_user(config_path, target=TEST_DB_NAME):
+    if target not in (DB_NAME, TEST_DB_NAME):
+        raise RuntimeError("Unsafe restoration target.")
+
     username = "ms_restore_" + uuid.uuid4().hex[:12]
     password = secrets.token_hex(32)
     account = f"'{username}'@'%'"
     # Escape underscores: MySQL database-level grants treat them as wildcards.
     partial_revokes = mysql_query(config_path, "SELECT @@GLOBAL.partial_revokes;")
-    grant_schema = (TEST_DB_NAME if partial_revokes == "1"
-                    else TEST_DB_NAME.replace("_", r"\_"))
+    if partial_revokes not in ("0", "1"):
+        raise RuntimeError("Unexpected MySQL partial_revokes setting.")
+    grant_schema = (target if partial_revokes == "1"
+                    else target.replace("_", r"\_"))
     query = (
         f"CREATE USER {account} IDENTIFIED BY '{password}' REQUIRE SSL;"
         f"GRANT SELECT, INSERT, CREATE, ALTER, INDEX, REFERENCES, LOCK TABLES "
@@ -331,19 +336,22 @@ def create_restore_user(config_path, target=TEST_DB_NAME):
     except Exception:
         drop_restore_user(config_path, username)
         raise RuntimeError("Unable to create restricted restoration user.") from None
-    print("Temporary restricted restoration user created.")
+    print(f"Temporary restricted restoration user created for: {target}")
     return {"username": username, "password": password}
 
 
 def verify_restore_permissions(config_path, target=TEST_DB_NAME):
-    mysql_query(config_path, "SELECT DATABASE();", target)
+    if target not in (DB_NAME, TEST_DB_NAME):
+        raise RuntimeError("Unsafe restoration target.")
+    if mysql_query(config_path, "SELECT DATABASE();", target) != target:
+        raise RuntimeError("Unable to confirm target database access.")
     result = subprocess.run(
         ["mysql", f"--defaults-extra-file={config_path}",
          "--database", (DB_NAME if target == TEST_DB_NAME else TEST_DB_NAME), "--execute", "SELECT 1;"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )
     if result.returncode == 0 or "ERROR 1044" not in result.stderr:
-        raise RuntimeError("Unable to confirm original database access denial.")
+        raise RuntimeError("Unable to confirm other database access denial.")
     print("Target database access: ALLOWED")
     print("Other database access: DENIED")
 
@@ -363,13 +371,19 @@ def restore_database(config_path, sql_path, target=TEST_DB_NAME):
 
     with open(sql_path, "rb") as sql_file:
 
-        subprocess.run(
+        result = subprocess.run(
             command,
             stdin=sql_file,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True
+            stderr=subprocess.PIPE,
+            check=False
         )
+        if result.returncode != 0:
+            # Report only numeric MySQL error codes and SQL line numbers.
+            details = re.findall(rb"ERROR (\d+)(?: \([A-Z0-9]+\))?(?: at line (\d+))?", result.stderr)
+            for code, line in details:
+                print(f"MySQL import error code: {code.decode()}, SQL line: {line.decode() or 'unknown'}", flush=True)
+            raise RuntimeError("SQL import failed; inspect target before retrying.")
 
     print("SQL restoration completed successfully.")
 
@@ -617,7 +631,7 @@ def main():
             if defaults != [schema["character_set"], schema["collation"]]:
                 raise RuntimeError("Original database defaults mismatch.")
 
-        # Create a temporary account restricted to the test schema.
+        # Create a temporary account restricted to the selected target schema.
         restore_credentials = create_restore_user(config_path, target)
         restore_username = restore_credentials["username"]
         try:
@@ -627,7 +641,9 @@ def main():
                 restore_directory, restore_credentials
             )
             del restore_credentials
+            print(f"Verifying restricted access to: {target}", flush=True)
             verify_restore_permissions(restore_config_path, target)
+            print(f"Starting SQL import into: {target}", flush=True)
             restore_database(restore_config_path, sql_path, target)
             restored_counts = validate_restored_data(
                 restore_config_path, expected_counts, target
