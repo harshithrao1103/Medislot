@@ -343,7 +343,6 @@ def restore_database(config_path, sql_path):
         f"--defaults-extra-file={config_path}",
         "--binary-mode",
         "--local-infile=0",
-        "--one-database",
         "--database", TEST_DB_NAME
     ]
 
@@ -390,6 +389,12 @@ def validate_restored_data(config_path, expected_counts):
     restored_tables = get_restored_tables(config_path)
 
     if sorted(restored_tables) != sorted(expected_counts):
+        print(f"Expected tables: {len(expected_counts)}")
+        print(f"Restored tables: {len(restored_tables)}")
+        missing_tables = sorted(set(expected_counts) - set(restored_tables))
+        unexpected_tables = sorted(set(restored_tables) - set(expected_counts))
+        print(f"Missing tables: {missing_tables}")
+        print(f"Unexpected tables: {unexpected_tables}")
         raise RuntimeError("Restored table inventory mismatch.")
 
     restored_counts = {}
