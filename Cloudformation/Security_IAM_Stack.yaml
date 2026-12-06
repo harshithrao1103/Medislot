@@ -1,4 +1,4 @@
-﻿AWSTemplateFormatVersion: '2010-09-09'
+AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   MediSlot Security Infrastructure -
   Security Groups, SSM Endpoint and Lambda IAM Roles.
@@ -16,6 +16,8 @@ Parameters:
   DashboardIngressCidr:
     Type: String
     Description: Public IPv4 CIDR allowed to access the doctor dashboard
+Conditions:
+  EnableDevDatabaseBackup: !Equals [!Ref Environment, dev]
 Resources:
   LambdaSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -907,6 +909,42 @@ Resources:
               - Effect: Allow
                 Action: [s3:GetObject]
                 Resource: !Sub arn:${AWS::Partition}:s3:::medislot-${Environment}-sam-artifacts-${AWS::AccountId}-${AWS::Region}/dashboard/*
+        - !If
+            - EnableDevDatabaseBackup
+            - PolicyName: DatabaseBackupRestoreAccess
+              PolicyDocument:
+                Version: '2012-10-17'
+                Statement:
+
+                  - Sid: ListDatabaseBackups
+                    Effect: Allow
+                    Action:
+                      - s3:ListBucket
+                      - s3:GetBucketLocation
+                    Resource: !Sub arn:${AWS::Partition}:s3:::medislot-${Environment}-db-backups-${AWS::AccountId}-${AWS::Region}
+
+                  - Sid: ReadWriteDatabaseBackups
+                    Effect: Allow
+                    Action:
+                      - s3:PutObject
+                      - s3:GetObject
+                      - s3:AbortMultipartUpload
+                    Resource: !Sub arn:${AWS::Partition}:s3:::medislot-${Environment}-db-backups-${AWS::AccountId}-${AWS::Region}/backups/*
+                  - Sid: ReadDatabaseMasterCredentials
+                    Effect: Allow
+                    Action:
+                      - secretsmanager:GetSecretValue
+                      - secretsmanager:DescribeSecret
+                    Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:rds!db-7965cd2d-1b15-4e64-a833-25dbdf003c25-Xf7c84'
+                  - Sid: DecryptDatabaseMasterCredentials
+                    Effect: Allow
+                    Action: [kms:Decrypt]
+                    Resource: !Sub arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/c73acad8-2834-4e89-96fe-e49523415470
+                    Condition:
+                      StringEquals:
+                        kms:ViaService: !Sub secretsmanager.${AWS::Region}.amazonaws.com
+                        kms:EncryptionContext:SecretARN: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:rds!db-7965cd2d-1b15-4e64-a833-25dbdf003c25-Xf7c84'
+            - !Ref AWS::NoValue
   DoctorDashboardInstanceProfile:
     Type: AWS::IAM::InstanceProfile
     Properties:
@@ -938,6 +976,26 @@ Resources:
       Tags:
         - Key: Name
           Value: !Sub medislot-${Environment}-doctor-dashboard-sg
+  RDSIngressFromDoctorDashboard:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: EnableDevDatabaseBackup
+    Properties:
+      GroupId: !Ref RDSSecurityGroup
+      IpProtocol: tcp
+      FromPort: 3306
+      ToPort: 3306
+      SourceSecurityGroupId: !Ref DoctorDashboardSecurityGroup
+      Description: Allow MySQL from Doctor Dashboard EC2 for database backup and restore
+  DoctorDashboardEgressToRDS:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: EnableDevDatabaseBackup
+    Properties:
+      GroupId: !Ref DoctorDashboardSecurityGroup
+      IpProtocol: tcp
+      FromPort: 3306
+      ToPort: 3306
+      DestinationSecurityGroupId: !Ref RDSSecurityGroup
+      Description: Allow Doctor Dashboard EC2 to connect to RDS MySQL
   CloudWatchLogsKmsKey:
     Type: AWS::KMS::Key
     Properties:
