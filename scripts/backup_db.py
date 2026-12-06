@@ -142,7 +142,7 @@ def mysql_query(config_path, query):
         "--batch",
         "--skip-column-names",
         "--database", DB_NAME,
-        "--execute", query
+        "--execute", "SET SESSION information_schema_stats_expiry=0; " + query
     ])
 
 
@@ -239,6 +239,7 @@ def create_database_dump(config_path, sql_path):
         subprocess.run(
             command,
             stdout=output,
+            stderr=subprocess.DEVNULL,
             check=True
         )
 
@@ -351,6 +352,84 @@ def write_json(file_path, data):
 # 15. MAIN BACKUP WORKFLOW
 # ==========================================================
 
+# ==========================================================
+# SOURCE DATA AND SCHEMA VALIDATION
+# ==========================================================
+
+def get_data_fingerprints(config_path, tables, database=DB_NAME):
+    fingerprints = {}
+    for table in tables:
+        command = [
+            "mysqldump", f"--defaults-extra-file={config_path}",
+            "--single-transaction", "--quick", "--no-tablespaces",
+            "--set-gtid-purged=OFF", "--no-create-info", "--skip-triggers",
+            "--skip-comments", "--compact", "--skip-extended-insert",
+            "--order-by-primary", "--hex-blob", "--skip-add-locks",
+            "--skip-disable-keys", "--default-character-set=utf8mb4",
+            database, table
+        ]
+        digest = hashlib.sha256()
+        # Stream data into the hash without logging patient records.
+        with tempfile.TemporaryFile() as errors:
+            with subprocess.Popen(command, stdout=subprocess.PIPE,
+                                  stderr=errors) as process:
+                for chunk in iter(lambda: process.stdout.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                if process.wait() != 0:
+                    raise RuntimeError(f"Fingerprint generation failed: {table}")
+        fingerprints[table] = digest.hexdigest()
+    return fingerprints
+
+
+def get_schema_metadata(config_path, tables):
+    database_defaults = mysql_query(config_path, """
+        SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME
+        FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = DATABASE();
+    """).split("\t")
+    charset, collation = database_defaults
+    result = {"character_set": charset, "collation": collation, "tables": {}}
+    for table in tables:
+        safe_table = table.replace("`", "``")
+        # SHOW CREATE includes the next AUTO_INCREMENT value, when applicable.
+        ddl = mysql_query(config_path, f"SHOW CREATE TABLE `{safe_table}`;")
+        counters = mysql_query(config_path, """
+            SELECT TABLE_NAME, AUTO_INCREMENT
+            FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE';
+        """)
+        counter_map = dict(line.split("\t", 1) for line in counters.splitlines())
+        counter = counter_map[table]
+        result["tables"][table] = {
+            "show_create_table": ddl,
+            "sha256": hashlib.sha256(ddl.encode("utf-8")).hexdigest(),
+            "auto_increment": None if counter == "NULL" else int(counter)
+        }
+    return result
+
+
+def validate_fingerprint_support(config_path):
+    # Deterministic row ordering requires a primary key on every table.
+    unsupported = mysql_query(config_path, """
+        SELECT t.TABLE_NAME FROM information_schema.TABLES t
+        WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE'
+        AND NOT EXISTS (SELECT 1 FROM information_schema.TABLE_CONSTRAINTS c
+            WHERE c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
+            AND c.CONSTRAINT_TYPE = 'PRIMARY KEY');
+    """)
+    if unsupported:
+        raise RuntimeError("Tables without primary keys detected.")
+    # This validation format covers base tables only; fail closed for other objects.
+    objects = mysql_query(config_path, """
+        SELECT (SELECT COUNT(*) FROM information_schema.TABLES
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE <> 'BASE TABLE')
+             + (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE())
+             + (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE())
+             + (SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = DATABASE());
+    """)
+    if int(objects) != 0:
+        raise RuntimeError("Unsupported non-table schema objects detected.")
+
+
 def main():
 
     started_at = datetime.now(timezone.utc)
@@ -417,6 +496,8 @@ def main():
 
         print(f"Total tables: {len(tables)}")
 
+        validate_fingerprint_support(config_path)
+
         # Collect preliminary row counts
         row_counts_before = get_row_counts(
             config_path,
@@ -427,6 +508,10 @@ def main():
 
         for table, count in row_counts_before.items():
             print(f"  {table}: {count}")
+
+        fingerprints_before = get_data_fingerprints(config_path, tables)
+        schema_before = get_schema_metadata(config_path, tables)
+        print("Source fingerprints and schema metadata collected.")
 
         # Prepare backup files
         sql_path = directory / f"{DB_NAME}.sql"
@@ -454,6 +539,25 @@ def main():
                 "Database row counts changed during backup. "
                 "Stop application writes and retry."
             )
+
+        if get_tables(config_path) != tables:
+            raise RuntimeError("Table inventory changed during backup.")
+        validate_fingerprint_support(config_path)
+        if get_data_fingerprints(config_path, tables) != fingerprints_before:
+            raise RuntimeError("Source data changed during backup.")
+        if get_schema_metadata(config_path, tables) != schema_before:
+            raise RuntimeError("Source schema or counters changed during backup.")
+        print("Before/after fingerprints and schema metadata match.")
+
+        fingerprints_path = directory / "data_fingerprints.json"
+        schema_path = directory / "schema_metadata.json"
+        write_json(fingerprints_path, {
+            "algorithm": "sha256-mysqldump-v1",
+            "tables": {table: {"sha256": fingerprints_before[table],
+                               "row_count": row_counts_before[table]}
+                       for table in tables}
+        })
+        write_json(schema_path, schema_before)
 
         # Compress SQL file
         compress_backup(
@@ -496,6 +600,14 @@ def main():
             "s3_bucket": BACKUP_BUCKET,
             "s3_prefix": backup_prefix,
             "row_counts_before_after_match": True,
+            "backup_format_version": 2,
+            "data_fingerprints_before_after_match": True,
+            "schema_before_after_match": True,
+            "validation_file_sha256": {
+                fingerprints_path.name: calculate_checksum(fingerprints_path),
+                schema_path.name: calculate_checksum(schema_path),
+                row_counts_path.name: calculate_checksum(row_counts_path)
+            },
             "restore_tested": False
         }
 
@@ -509,7 +621,9 @@ def main():
             gzip_path,
             row_counts_path,
             checksum_path,
-            metadata_path
+            metadata_path,
+            fingerprints_path,
+            schema_path
         ]
 
         for file_path in backup_files:

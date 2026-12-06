@@ -1,4 +1,3 @@
-
 name: Restore Medislot Database
 
 on:
@@ -8,8 +7,18 @@ on:
         description: "Database backup ID from S3"
         required: true
         type: string
+
+      mode:
+        description: "Select restoration mode"
+        required: true
+        type: choice
+        default: test
+        options:
+          - test
+          - actual
+
       confirmation:
-        description: "Type RESTORE_TEST to confirm test restoration"
+        description: "Type RESTORE_TEST or RESTORE_ORIGINAL"
         required: true
         type: string
 
@@ -38,12 +47,13 @@ jobs:
         shell: bash
         env:
           BACKUP_ID: ${{ inputs.backup_id }}
+          RESTORE_MODE: ${{ inputs.mode }}
           CONFIRMATION: ${{ inputs.confirmation }}
         run: |
           set -euo pipefail
 
-          if [[ "$CONFIRMATION" != "RESTORE_TEST" ]]; then
-            echo "Invalid restoration confirmation."
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "Restoration is permitted only from main."
             exit 1
           fi
 
@@ -52,8 +62,35 @@ jobs:
             exit 1
           fi
 
+          case "$RESTORE_MODE" in
+
+            test)
+              if [[ "$CONFIRMATION" != "RESTORE_TEST" ]]; then
+                echo "Type RESTORE_TEST to confirm."
+                exit 1
+              fi
+
+              echo "Restoration target: MediSlotDB_restore_test"
+              ;;
+
+            actual)
+              if [[ "$CONFIRMATION" != "RESTORE_ORIGINAL" ]]; then
+                echo "Type RESTORE_ORIGINAL to confirm."
+                exit 1
+              fi
+
+              echo "Restoration target: MediSlotDB"
+              ;;
+
+            *)
+              echo "Invalid restoration mode."
+              exit 1
+              ;;
+
+          esac
+
           echo "Backup ID: $BACKUP_ID"
-          echo "Restoration mode: TEST ONLY"
+          echo "Restoration mode: $RESTORE_MODE"
 
       # 2. Checkout repository
       - name: Checkout repository
@@ -106,7 +143,7 @@ jobs:
             --query 'InstanceInformationList[0].PingStatus' \
             --output text)
 
-          if [ "$STATUS" != "Online" ]; then
+          if [[ "$STATUS" != "Online" ]]; then
             echo "EC2 is not available through SSM."
             exit 1
           fi
@@ -120,6 +157,8 @@ jobs:
         env:
           INSTANCE_ID: ${{ steps.ec2.outputs.instance_id }}
           BACKUP_ID: ${{ inputs.backup_id }}
+          RESTORE_MODE: ${{ inputs.mode }}
+          CONFIRMATION: ${{ inputs.confirmation }}
         run: |
           set -euo pipefail
 
@@ -130,19 +169,27 @@ jobs:
             --arg backup_script "$BACKUP_SCRIPT" \
             --arg restore_script "$RESTORE_SCRIPT" \
             --arg backup_id "$BACKUP_ID" \
+            --arg restore_mode "$RESTORE_MODE" \
+            --arg confirmation "$CONFIRMATION" \
             '{
               commands: [
                 "set -eu",
                 "umask 077",
                 "command -v python3",
                 "command -v mysql",
+                "command -v mysqldump",
                 "command -v aws",
                 "command -v curl",
                 "WORK_DIR=$(mktemp -d /tmp/medislot-restore-run.XXXXXX)",
                 "trap '\''rm -rf \"$WORK_DIR\"'\'' EXIT",
-                ("printf %s " + $backup_script + " | base64 -d > \"$WORK_DIR/backup_db.py\""),
-                ("printf %s " + $restore_script + " | base64 -d > \"$WORK_DIR/restore_db.py\""),
-                ("python3 -u \"$WORK_DIR/restore_db.py\" --backup-id " + $backup_id)
+                ("printf %s " + ($backup_script | @sh) + " | base64 -d > \"$WORK_DIR/backup_db.py\""),
+                ("printf %s " + ($restore_script | @sh) + " | base64 -d > \"$WORK_DIR/restore_db.py\""),
+                (
+                  "python3 -u \"$WORK_DIR/restore_db.py\"" +
+                  " --backup-id " + ($backup_id | @sh) +
+                  " --mode " + ($restore_mode | @sh) +
+                  " --confirmation " + ($confirmation | @sh)
+                )
               ],
               executionTimeout: ["1200"]
             }' > ssm-parameters.json
@@ -150,7 +197,7 @@ jobs:
           COMMAND_ID=$(aws ssm send-command \
             --instance-ids "$INSTANCE_ID" \
             --document-name "AWS-RunShellScript" \
-            --comment "Medislot RDS test restoration" \
+            --comment "Medislot RDS ${RESTORE_MODE} restoration" \
             --parameters file://ssm-parameters.json \
             --timeout-seconds 300 \
             --query 'Command.CommandId' \
@@ -179,13 +226,17 @@ jobs:
             echo "Restoration status: $STATUS"
 
             case "$STATUS" in
+
               Success)
+                echo "Database restoration completed."
                 exit 0
                 ;;
+
               Failed|Cancelled|TimedOut|Cancelling)
                 echo "Database restoration failed."
                 exit 1
                 ;;
+
             esac
 
             sleep 10
@@ -193,6 +244,7 @@ jobs:
           done
 
           echo "Timed out waiting for restoration."
+          echo "Check the SSM command before retrying."
           exit 1
 
       # 9. Display restoration results

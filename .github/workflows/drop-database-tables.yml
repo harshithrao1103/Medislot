@@ -1,0 +1,316 @@
+name: Drop Medislot Database Tables
+
+on:
+  workflow_dispatch:
+    inputs:
+      backup_id:
+        description: "Verified database backup ID from S3"
+        required: true
+        type: string
+
+      snapshot_id:
+        description: "Fresh manual RDS snapshot identifier"
+        required: true
+        type: string
+
+      mode:
+        description: "Select operation mode"
+        required: true
+        type: choice
+        default: dry-run
+        options:
+          - dry-run
+          - execute
+
+      maintenance_confirmed:
+        description: "Confirm all application writes are stopped"
+        required: true
+        type: boolean
+        default: false
+
+      confirmation:
+        description: "For deletion, enter DROP_MEDISLOT_TABLES:<backup_id>"
+        required: false
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: medislot-dev-database-maintenance
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  EC2_NAME: medislot-dev-doctor-dashboard
+
+jobs:
+  drop-database-tables:
+    name: Validate and Drop RDS Tables
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+
+      # 1. Validate workflow inputs
+      - name: Validate deletion inputs
+        shell: bash
+        env:
+          BACKUP_ID: ${{ inputs.backup_id }}
+          SNAPSHOT_ID: ${{ inputs.snapshot_id }}
+          MODE: ${{ inputs.mode }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          MAINTENANCE: ${{ inputs.maintenance_confirmed }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "Only the main branch is permitted."
+            exit 1
+          fi
+
+          if [[ ! "$BACKUP_ID" =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{12}$ ]]; then
+            echo "Invalid backup ID."
+            exit 1
+          fi
+
+          if [[ ! "$SNAPSHOT_ID" =~ ^[a-zA-Z][a-zA-Z0-9-]{0,254}$ ]]; then
+            echo "Invalid snapshot ID."
+            exit 1
+          fi
+
+          case "$MODE" in
+
+            dry-run)
+              echo "Dry run selected. No tables will be deleted."
+              ;;
+
+            execute)
+              if [[ "$MAINTENANCE" != "true" ]]; then
+                echo "Maintenance confirmation is required."
+                exit 1
+              fi
+
+              if [[ "$CONFIRMATION" != "DROP_MEDISLOT_TABLES:$BACKUP_ID" ]]; then
+                echo "Invalid deletion confirmation."
+                exit 1
+              fi
+
+              echo "Actual table deletion requested."
+              ;;
+
+            *)
+              echo "Invalid operation mode."
+              exit 1
+              ;;
+
+          esac
+
+          echo "Backup ID: $BACKUP_ID"
+          echo "Snapshot ID: $SNAPSHOT_ID"
+          echo "Operation mode: $MODE"
+
+      # 2. Checkout repository
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 3. Authenticate with AWS
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # 4. Validate Python scripts
+      - name: Validate Python scripts
+        run: |
+          python3 -m py_compile \
+            scripts/backup_db.py \
+            scripts/restore_db.py \
+            scripts/drop_tables.py
+
+      # 5. Find running EC2 instance
+      - name: Find Doctor Dashboard EC2
+        id: ec2
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          INSTANCE_IDS=$(aws ec2 describe-instances \
+            --filters \
+              "Name=tag:Name,Values=${EC2_NAME}" \
+              "Name=instance-state-name,Values=running" \
+            --query 'Reservations[].Instances[].InstanceId' \
+            --output json)
+
+          INSTANCE_ID=$(echo "$INSTANCE_IDS" | jq -er \
+            'if length == 1 then .[0] else error("Expected exactly one running EC2 instance") end')
+
+          echo "instance_id=$INSTANCE_ID" >> "$GITHUB_OUTPUT"
+          echo "Selected EC2 instance: $INSTANCE_ID"
+
+      # 6. Verify SSM connectivity
+      - name: Verify SSM connectivity
+        shell: bash
+        env:
+          INSTANCE_ID: ${{ steps.ec2.outputs.instance_id }}
+        run: |
+          set -euo pipefail
+
+          STATUS=$(aws ssm describe-instance-information \
+            --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
+            --query 'InstanceInformationList[0].PingStatus' \
+            --output text)
+
+          if [[ "$STATUS" != "Online" ]]; then
+            echo "EC2 is not available through SSM."
+            exit 1
+          fi
+
+          echo "EC2 SSM status: Online"
+
+      # 7. Transfer and execute Python scripts
+      - name: Execute controlled table deletion
+        id: deletion
+        shell: bash
+        env:
+          INSTANCE_ID: ${{ steps.ec2.outputs.instance_id }}
+          BACKUP_ID: ${{ inputs.backup_id }}
+          SNAPSHOT_ID: ${{ inputs.snapshot_id }}
+          MODE: ${{ inputs.mode }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          MAINTENANCE: ${{ inputs.maintenance_confirmed }}
+        run: |
+          set -euo pipefail
+
+          BACKUP_SCRIPT=$(base64 -w 0 scripts/backup_db.py)
+          RESTORE_SCRIPT=$(base64 -w 0 scripts/restore_db.py)
+          DROP_SCRIPT=$(base64 -w 0 scripts/drop_tables.py)
+
+          jq -n \
+            --arg backup_script "$BACKUP_SCRIPT" \
+            --arg restore_script "$RESTORE_SCRIPT" \
+            --arg drop_script "$DROP_SCRIPT" \
+            --arg backup_id "$BACKUP_ID" \
+            --arg snapshot_id "$SNAPSHOT_ID" \
+            --arg mode "$MODE" \
+            --arg confirmation "$CONFIRMATION" \
+            --arg maintenance "$MAINTENANCE" \
+            '{
+              commands: [
+                "set -eu",
+                "umask 077",
+                "command -v python3",
+                "command -v mysql",
+                "command -v mysqldump",
+                "command -v aws",
+                "command -v curl",
+                "WORK_DIR=$(mktemp -d /tmp/medislot-drop-run.XXXXXX)",
+                "trap '\''rm -rf \"$WORK_DIR\"'\'' EXIT",
+
+                (
+                  "printf %s " + ($backup_script | @sh) +
+                  " | base64 -d > \"$WORK_DIR/backup_db.py\""
+                ),
+
+                (
+                  "printf %s " + ($restore_script | @sh) +
+                  " | base64 -d > \"$WORK_DIR/restore_db.py\""
+                ),
+
+                (
+                  "printf %s " + ($drop_script | @sh) +
+                  " | base64 -d > \"$WORK_DIR/drop_tables.py\""
+                ),
+
+                (
+                  "python3 -u \"$WORK_DIR/drop_tables.py\"" +
+                  " --backup-id " + ($backup_id | @sh) +
+                  " --snapshot-id " + ($snapshot_id | @sh) +
+                  " --confirmation " + ($confirmation | @sh) +
+
+                  (if $maintenance == "true"
+                   then " --maintenance-confirmed"
+                   else ""
+                   end) +
+
+                  (if $mode == "execute"
+                   then " --execute"
+                   else ""
+                   end)
+                )
+              ],
+              executionTimeout: ["1200"]
+            }' > ssm-parameters.json
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Medislot table deletion ${MODE}" \
+            --parameters file://ssm-parameters.json \
+            --timeout-seconds 300 \
+            --query 'Command.CommandId' \
+            --output text)
+
+          echo "command_id=$COMMAND_ID" >> "$GITHUB_OUTPUT"
+          echo "SSM Command ID: $COMMAND_ID"
+
+      # 8. Wait for operation completion
+      - name: Wait for operation completion
+        shell: bash
+        env:
+          INSTANCE_ID: ${{ steps.ec2.outputs.instance_id }}
+          COMMAND_ID: ${{ steps.deletion.outputs.command_id }}
+        run: |
+          set -euo pipefail
+
+          for attempt in $(seq 1 140); do
+
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --query Status \
+              --output text 2>/dev/null || echo "Pending")
+
+            echo "Operation status: $STATUS"
+
+            case "$STATUS" in
+
+              Success)
+                echo "Operation completed successfully."
+                exit 0
+                ;;
+
+              Failed|Cancelled|TimedOut|Cancelling)
+                echo "Operation failed."
+                exit 1
+                ;;
+
+            esac
+
+            sleep 10
+
+          done
+
+          echo "Timed out waiting for operation."
+          echo "Inspect SSM command status before retrying."
+          exit 1
+
+      # 9. Display operation results
+      - name: Display operation results
+        if: always() && steps.deletion.outputs.command_id != ''
+        shell: bash
+        env:
+          INSTANCE_ID: ${{ steps.ec2.outputs.instance_id }}
+          COMMAND_ID: ${{ steps.deletion.outputs.command_id }}
+        run: |
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$INSTANCE_ID" \
+            --query '{
+              Status:Status,
+              Output:StandardOutputContent,
+              Errors:StandardErrorContent
+            }' \
+            --output json

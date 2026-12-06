@@ -7,6 +7,7 @@ import tempfile
 import subprocess
 import secrets
 import uuid
+import hashlib
 
 from pathlib import Path
 
@@ -18,7 +19,8 @@ from backup_db import (
     get_database_credentials,
     create_mysql_config,
     calculate_checksum,
-    run_command
+    run_command,
+    get_data_fingerprints
 )
 
 
@@ -45,7 +47,7 @@ def mysql_query(config_path, query, database=None):
     if database:
         command.extend(["--database", database])
 
-    command.extend(["--execute", query])
+    command.extend(["--execute", "SET SESSION information_schema_stats_expiry=0; " + query])
 
     return run_command(command)
 
@@ -102,6 +104,17 @@ def download_backup(directory, backup_prefix):
         )
 
         print(f"Downloaded: {filename}")
+
+    metadata = json.loads((directory / "metadata.json").read_text())
+    version = metadata.get("backup_format_version", 1)
+    if version not in (1, 2):
+        raise RuntimeError("Unsupported backup format.")
+    if version == 2:
+        for filename in ("data_fingerprints.json", "schema_metadata.json"):
+            aws_command("s3", "cp", f"s3://{BACKUP_BUCKET}/{backup_prefix}/{filename}",
+                        str(directory / filename), "--only-show-errors")
+            print(f"Downloaded: {filename}")
+
 
 
 # ==========================================================
@@ -226,7 +239,7 @@ def decompress_backup(directory, metadata):
 # 7. CREATE TEST DATABASE
 # ==========================================================
 
-def create_test_database(config_path):
+def create_test_database(config_path, schema=None):
 
     # Safety protection: never restore into the original DB.
     if TEST_DB_NAME.lower() == DB_NAME.lower():
@@ -263,6 +276,8 @@ def create_test_database(config_path):
     if len(settings) != 2:
         raise RuntimeError("Unable to retrieve database settings.")
 
+    if schema is not None:
+        settings = [schema["character_set"], schema["collation"]]
     charset, collation = settings
 
     if not all(
@@ -294,7 +309,7 @@ def drop_restore_user(config_path, username):
     print("Temporary restoration user removed.")
 
 
-def create_restore_user(config_path):
+def create_restore_user(config_path, target=TEST_DB_NAME):
     username = "ms_restore_" + uuid.uuid4().hex[:12]
     password = secrets.token_hex(32)
     account = f"'{username}'@'%'"
@@ -320,22 +335,22 @@ def create_restore_user(config_path):
     return {"username": username, "password": password}
 
 
-def verify_restore_permissions(config_path):
-    mysql_query(config_path, "SELECT DATABASE();", TEST_DB_NAME)
+def verify_restore_permissions(config_path, target=TEST_DB_NAME):
+    mysql_query(config_path, "SELECT DATABASE();", target)
     result = subprocess.run(
         ["mysql", f"--defaults-extra-file={config_path}",
-         "--database", DB_NAME, "--execute", "SELECT 1;"],
+         "--database", (DB_NAME if target == TEST_DB_NAME else TEST_DB_NAME), "--execute", "SELECT 1;"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )
     if result.returncode == 0 or "ERROR 1044" not in result.stderr:
         raise RuntimeError("Unable to confirm original database access denial.")
-    print("Test database access: ALLOWED")
-    print("Original database access: DENIED")
+    print("Target database access: ALLOWED")
+    print("Other database access: DENIED")
 
 
-def restore_database(config_path, sql_path):
+def restore_database(config_path, sql_path, target=TEST_DB_NAME):
 
-    if TEST_DB_NAME.lower() == DB_NAME.lower():
+    if target not in (DB_NAME, TEST_DB_NAME):
         raise RuntimeError("Unsafe restoration target.")
 
     command = [
@@ -343,7 +358,7 @@ def restore_database(config_path, sql_path):
         f"--defaults-extra-file={config_path}",
         "--binary-mode",
         "--local-infile=0",
-        "--database", TEST_DB_NAME
+        "--database", target
     ]
 
     with open(sql_path, "rb") as sql_file:
@@ -363,7 +378,7 @@ def restore_database(config_path, sql_path):
 # 9. GET RESTORED TABLES
 # ==========================================================
 
-def get_restored_tables(config_path):
+def get_restored_tables(config_path, target=TEST_DB_NAME):
 
     result = mysql_query(
         config_path,
@@ -374,7 +389,7 @@ def get_restored_tables(config_path):
           AND TABLE_TYPE = 'BASE TABLE'
         ORDER BY TABLE_NAME;
         """,
-        TEST_DB_NAME
+        target
     )
 
     return result.splitlines() if result else []
@@ -384,9 +399,9 @@ def get_restored_tables(config_path):
 # 10. VALIDATE RESTORED RECORDS
 # ==========================================================
 
-def validate_restored_data(config_path, expected_counts):
+def validate_restored_data(config_path, expected_counts, target=TEST_DB_NAME):
 
-    restored_tables = get_restored_tables(config_path)
+    restored_tables = get_restored_tables(config_path, target)
 
     if sorted(restored_tables) != sorted(expected_counts):
         print(f"Expected tables: {len(expected_counts)}")
@@ -412,7 +427,7 @@ def validate_restored_data(config_path, expected_counts):
             mysql_query(
                 config_path,
                 f"SELECT COUNT(*) FROM `{safe_table}`;",
-                TEST_DB_NAME
+                target
             )
         )
 
@@ -444,6 +459,85 @@ def validate_restored_data(config_path, expected_counts):
 # 11. MAIN RESTORATION WORKFLOW
 # ==========================================================
 
+def load_validation(directory, metadata, counts):
+    if metadata.get("backup_format_version", 1) == 1:
+        return None, None
+    if not all(metadata.get(k) is True for k in (
+        "data_fingerprints_before_after_match", "schema_before_after_match")):
+        raise RuntimeError("Source validation flags missing.")
+    for name in ("row_counts.json", "data_fingerprints.json", "schema_metadata.json"):
+        if calculate_checksum(directory / name) != metadata["validation_file_sha256"][name]:
+            raise RuntimeError("Validation file checksum mismatch.")
+    fingerprints = json.loads((directory / "data_fingerprints.json").read_text())
+    schema = json.loads((directory / "schema_metadata.json").read_text())
+    if fingerprints["algorithm"] != "sha256-mysqldump-v1":
+        raise RuntimeError("Unsupported fingerprint algorithm.")
+    if set(fingerprints["tables"]) != set(counts) or set(schema["tables"]) != set(counts):
+        raise RuntimeError("Validation inventory mismatch.")
+    for table, count in counts.items():
+        entry = fingerprints["tables"][table]
+        if entry["row_count"] != count or not re.fullmatch(r"[a-f0-9]{64}", entry["sha256"]):
+            raise RuntimeError("Invalid fingerprint metadata.")
+    return fingerprints, schema
+
+
+def ident(value):
+    return "`" + value.replace("`", "``") + "`"
+
+
+def validate_integrity(config, target, counts, fingerprints, schema):
+    if fingerprints is not None:
+        actual = get_data_fingerprints(config, sorted(counts), target)
+        for table in counts:
+            if actual[table] != fingerprints["tables"][table]["sha256"]:
+                raise RuntimeError(f"Data fingerprint mismatch: {table}")
+            ddl = mysql_query(config, f"SHOW CREATE TABLE {ident(table)};", target)
+            expected = schema["tables"][table]
+            if hashlib.sha256(ddl.encode("utf-8")).hexdigest() != expected["sha256"]:
+                raise RuntimeError(f"Schema mismatch: {table}")
+        defaults = mysql_query(config, "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=DATABASE();", target).split("\t")
+        if defaults != [schema["character_set"], schema["collation"]]:
+            raise RuntimeError("Database defaults mismatch.")
+        print("Source fingerprints and table schemas: PASSED")
+    else:
+        print("Legacy backup: source fingerprints and exact schemas unavailable.")
+    counters = mysql_query(config, "SELECT c.TABLE_NAME,c.COLUMN_NAME,t.AUTO_INCREMENT FROM information_schema.COLUMNS c JOIN information_schema.TABLES t ON c.TABLE_SCHEMA=t.TABLE_SCHEMA AND c.TABLE_NAME=t.TABLE_NAME WHERE c.TABLE_SCHEMA=DATABASE() AND c.EXTRA LIKE '%auto_increment%';", target)
+    seen = set()
+    for line in counters.splitlines():
+        table, column, next_id = line.split("\t")
+        maximum = mysql_query(config, f"SELECT MAX({ident(column)}) FROM {ident(table)};", target)
+        if next_id == "NULL" or int(next_id) <= (0 if maximum == "NULL" else int(maximum)):
+            raise RuntimeError(f"Unsafe AUTO_INCREMENT: {table}")
+        if schema is not None and int(next_id) != schema["tables"][table]["auto_increment"]:
+            raise RuntimeError(f"AUTO_INCREMENT mismatch: {table}")
+        seen.add(table)
+    if schema is not None and seen != {t for t,v in schema["tables"].items() if v["auto_increment"] is not None}:
+        raise RuntimeError("AUTO_INCREMENT inventory mismatch.")
+    print(f"AUTO_INCREMENT counters: {len(seen)} PASSED")
+    rows = mysql_query(config, "SELECT CONSTRAINT_NAME,TABLE_NAME,COLUMN_NAME,REFERENCED_TABLE_SCHEMA,REFERENCED_TABLE_NAME,REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL ORDER BY TABLE_NAME,CONSTRAINT_NAME,ORDINAL_POSITION;", target)
+    groups = {}
+    for line in rows.splitlines():
+        name, child, col, parent_db, parent, parent_col = line.split("\t")
+        if parent_db != target:
+            raise RuntimeError("Cross-database foreign key detected.")
+        groups.setdefault((name, child, parent), []).append((col, parent_col))
+    for (_, child, parent), columns in groups.items():
+        conditions = " AND ".join(f"c.{ident(c)}=p.{ident(p)}" for c,p in columns)
+        nonnull = " AND ".join(f"c.{ident(c)} IS NOT NULL" for c,p in columns)
+        sql = f"SELECT COUNT(*) FROM {ident(child)} c WHERE {nonnull} AND NOT EXISTS (SELECT 1 FROM {ident(parent)} p WHERE {conditions});"
+        if int(mysql_query(config, sql, target)):
+            raise RuntimeError(f"Orphan records: {child}")
+    print(f"Foreign key constraints: {len(groups)} PASSED")
+
+
+def require_empty_target(config, target):
+    if mysql_query(config, "SELECT DATABASE();", target) != target:
+        raise RuntimeError("Target database missing.")
+    objects = mysql_query(config, "SELECT (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE())+(SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE())+(SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA=DATABASE())+(SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE());", target)
+    if int(objects) != 0:
+        raise RuntimeError("Actual restoration requires an empty database.")
+
+
 def main():
 
     parser = argparse.ArgumentParser()
@@ -454,19 +548,24 @@ def main():
         help="S3 database backup ID"
     )
 
+    parser.add_argument("--mode", choices=["test", "actual"], default="test")
+    parser.add_argument("--confirmation", default="")
     args = parser.parse_args()
+    target = TEST_DB_NAME if args.mode == "test" else DB_NAME
+    if args.mode == "actual" and args.confirmation != "RESTORE_ORIGINAL":
+        raise RuntimeError("Explicit actual restoration confirmation required.")
 
     backup_id = args.backup_id
 
     backup_prefix = get_backup_prefix(backup_id)
 
     print("=" * 60)
-    print("MEDISLOT DATABASE TEST RESTORATION")
+    print(f"MEDISLOT DATABASE {args.mode.upper()} RESTORATION")
     print("=" * 60)
 
     print(f"Backup ID: {backup_id}")
     print(f"Original database: {DB_NAME}")
-    print(f"Restoration target: {TEST_DB_NAME}")
+    print(f"Restoration target: {target}")
 
     with tempfile.TemporaryDirectory(
         prefix="medislot-restore-"
@@ -487,6 +586,9 @@ def main():
             backup_prefix
         )
 
+        fingerprints, schema = load_validation(directory, metadata, expected_counts)
+        if args.mode == "actual" and schema is None:
+            raise RuntimeError("Actual restoration requires a version 2 backup.")
         # Decompress SQL backup.
         sql_path = decompress_backup(
             directory,
@@ -504,10 +606,19 @@ def main():
         del credentials
 
         # Create separate test database.
-        create_test_database(config_path)
+        if args.mode == "test":
+            create_test_database(config_path, schema)
+        else:
+            require_empty_target(config_path, target)
+            # Require the retained test database to match this exact backup.
+            validate_restored_data(config_path, expected_counts, TEST_DB_NAME)
+            validate_integrity(config_path, TEST_DB_NAME, expected_counts, fingerprints, schema)
+            defaults = mysql_query(config_path, "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=DATABASE();", target).split("\t")
+            if defaults != [schema["character_set"], schema["collation"]]:
+                raise RuntimeError("Original database defaults mismatch.")
 
         # Create a temporary account restricted to the test schema.
-        restore_credentials = create_restore_user(config_path)
+        restore_credentials = create_restore_user(config_path, target)
         restore_username = restore_credentials["username"]
         try:
             restore_directory = directory / "restricted"
@@ -516,24 +627,26 @@ def main():
                 restore_directory, restore_credentials
             )
             del restore_credentials
-            verify_restore_permissions(restore_config_path)
-            restore_database(restore_config_path, sql_path)
+            verify_restore_permissions(restore_config_path, target)
+            restore_database(restore_config_path, sql_path, target)
             restored_counts = validate_restored_data(
-                restore_config_path, expected_counts
+                restore_config_path, expected_counts, target
             )
+            validate_integrity(restore_config_path, target, expected_counts, fingerprints, schema)
         finally:
             drop_restore_user(config_path, restore_username)
 
         print("\n" + "=" * 60)
-        print("TEST RESTORATION SUCCESSFUL")
+        print(f"{args.mode.upper()} RESTORATION SUCCESSFUL")
         print("=" * 60)
 
         print(f"Backup ID: {backup_id}")
-        print(f"Restored database: {TEST_DB_NAME}")
+        print(f"Restored database: {target}")
         print(f"Total tables: {len(restored_counts)}")
         print(f"Total rows: {sum(restored_counts.values())}")
         print("Table inventory and row counts: PASSED")
-        print("Original database was not the restoration target.")
+        if args.mode == "test":
+            print("Original database was not the restoration target.")
 
 
 # ==========================================================

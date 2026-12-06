@@ -944,6 +944,12 @@ Resources:
                       StringEquals:
                         kms:ViaService: !Sub secretsmanager.${AWS::Region}.amazonaws.com
                         kms:EncryptionContext:SecretARN: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:rds!db-7965cd2d-1b15-4e64-a833-25dbdf003c25-Xf7c84'
+                  - Sid: DescribeDatabaseRecoveryResources
+                    Effect: Allow
+                    Action:
+                      - rds:DescribeDBSnapshots
+                      - rds:DescribeDBInstances
+                    Resource: '*'
             - !Ref AWS::NoValue
   DoctorDashboardInstanceProfile:
     Type: AWS::IAM::InstanceProfile
